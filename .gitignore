@@ -1,25 +1,14 @@
 .directory
-
-## local notes
-/docs/
-
-## editors
-/.idea
-
-## system files
 .DS_Store
-
-## npm
-/node_modules/
-/npm-debug.log
-
-## testing
-/coverage/
-
-## temp folders
-/.tmp/
-
-# build
-/_site/
-/dist/
-/out-tsc/
+.idea/
+.tmp/
+.vite/
+.nimi/local/
+node_modules/
+coverage/
+dist/
+dist-web/
+out-tsc/
+_site/
+*.nimiapp
+npm-debug.log
