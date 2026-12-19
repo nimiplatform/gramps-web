@@ -1,43 +1,49 @@
-# Gramps Web — Local-First Genealogy Workbench
+# Gramps Web — Real Upstream Gramps Web Client
 
-Gramps Web is a local-first family history and genealogical research workbench modeled on the open-source Gramps genealogy system. Explore interactive multi-generation ancestor, descendant, and hourglass family tree charts, manage people, families, events, hierarchical places, primary sources, and oral history stories, and import or export standard GEDCOM 5.5.1 files directly in your browser.
+Gramps Web for Nimi Desktop packages the **real upstream Gramps Web Lit/WebComponents frontend** (`gramps-project/gramps-web`) as a native Electron companion connecting directly to your own self-hosted **Gramps Web API** server (`http://` on LAN/loopback or `https://` over the internet).
+
+This app is a **companion client** — it does **not** bundle a Python Gramps/SQLite backend and ships **no** fake or simulated demo family tree. Every tree chart, person profile, family link, event timeline, map, source, citation, media thumbnail, and search result comes live from your own Gramps Web API server.
 
 ## First Steps
 
-1. **Explore the interactive Family Tree immediately** — Gramps Web opens offline with a seeded four-generation starter archive (the Lindholm–Vargas Family Archive, 1868–2016) so you can inspect charts, relationships, timelines, places, and citations right away without creating an account or signing in.
-2. **Switch chart modes & focus ancestors** — In **Family Tree**, toggle between **Hourglass**, **Ancestors**, and **Descendants**, pan or zoom the SVG tree, click any person card to inspect their vital dates, relationships, events, sources, and oral history notes, or click **Focus in Tree** to recenter the pedigree on that ancestor.
-3. **Add & link relatives** — Use **Add Person** from the top bar or quick **+ Parent / + Spouse / + Child** actions in the Person Inspector to grow your tree, and switch across **People**, **Families**, **Timeline**, **Places**, **Sources**, and **Stories** to maintain structured Gramps records (`Ixxxx`, `Fxxxx`, `Exxxx`, `Pxxxx`, `Sxxxx`, `Nxxxx`).
-4. **Import or export GEDCOM 5.5.1** — Open **GEDCOM & Archive** from the header to import an existing `.ged` file (merge into the current archive or replace it), download your family tree as a standards-compliant UTF-8 GEDCOM 5.5.1 file compatible with Gramps Desktop and major genealogy tools, or save/restore a complete JSON archive snapshot.
+1. **Connect to Your Gramps Web API Server** — On first launch, enter the base URL of your self-hosted Gramps Web API server (for example `http://192.168.1.50:5555` or `https://tree.example.com`) and click **Test Connection** to verify `GET /api/metadata/`.
+2. **Sign In Through Upstream Gramps Web** — Once connected, the real upstream Gramps Web interface loads immediately against `/_gramps_proxy` and signs in directly against your server (`POST /api/token/`). Browse ancestor/descendant/hourglass/relationship charts, people, families, events, places, maps, sources, citations, notes, reports, and search exactly as in upstream Gramps Web.
+3. **Switch Server or Disconnect Anytime** — Open the **Genealogy Historian** drawer (`Alt+G`) or connection settings to switch to another Gramps Web API server or disconnect, clearing your saved server profile and revoking the proxy allowlist immediately.
 
-## Optional AI Family Historian (Nimi Runtime)
+## On-Demand Genealogy Historian Copilot (`Alt+G`)
 
-Open **AI Historian** from the header or from any person's inspector whenever you want on-demand AI assistance routed through your connected Nimi Runtime using the optional `historian` text-generation slot (cloud or local model):
+Press **`Alt+G`** or click **Genealogy Historian** whenever you are connected to your Gramps Web API server to open the on-demand Nimi AI drawer powered by the `historian` (`text.generate`) model slot:
 
-- **Narrative Biography & Era Context** — Generates a grounded biographical narrative, historical era timeline, and research leads for any selected person based on their recorded dates, places, occupations, events, and citations, with one-click saving as an Oral History note attached to that person.
-- **Oral History & Obituary Extractor** — Paste a paragraph of a family member's oral history or an obituary (or click **Load Sample Story**) to extract structured Person, Birth, Marriage, Death, Place, and Family records as JSON, review the draft, and add the extracted records to your tree in one click.
+- **Biographical Narrative** — Drafts a historically grounded biographical summary from live people, families, and events read from your connected Gramps Web API (`/api/people/`, `/api/events/`, `/api/families/`, `/api/search/`).
+- **Historical Era Context** — Places recorded vital dates, events, and places into historical timeline context while clearly separating verified archive facts from general background.
+- **Research-Gap Checklist** — Identifies missing vital events, unverified dates or places, and concrete next archival steps based strictly on live Gramps records.
 
-AI Historian is entirely optional. If Nimi is disconnected or the `historian` slot is not yet configured, clicking an AI action opens Nimi Center to guide setup while leaving your local family tree, unsaved edits, and story drafts untouched. Always verify AI-generated narratives and extracted facts against primary archival records.
+The Historian Copilot is strictly read-only: it never fabricates ancestors or dates absent from your tree and never mutates Gramps Web data automatically. Using upstream Gramps Web works without signing in to Nimi; Nimi Runtime is only prompted on demand when you invoke the Historian Copilot or share cross-app integrations.
 
 ## Cross-App Genealogy Integration
 
-When connected to Nimi Runtime, Gramps Web passively registers the local partner service `gramps.genealogy.v1` (**Gramps Web · Family Tree & Genealogy**) with read-only operations (`list_people`, `get_person_family`, and `search_events`). Permitted Nimi Apps can look up relatives, family branches, and chronological events under Nimi Home permissions; Gramps Web unregisters automatically on disconnect or session revocation.
+When connected to Nimi Runtime, Gramps Web registers the read-only integration `io.github.nimiplatform.gramps-web.genealogy.v1` backed live by your connected Gramps Web API server:
 
-## Data & Privacy
+- `genealogy.get_metadata` — Reads tree and server metadata (`GET /api/metadata/`), including Gramps/Web API version, database name/type, locale, and object counts.
+- `genealogy.search_records` — Queries `GET /api/search/` across people, families, events, places, sources, citations, repositories, notes, and media.
 
-- All people, families, events, hierarchical places, sources, citations, and oral history stories are stored locally in your browser's `localStorage` on this device (`gramps-web.nimi.archive.v1`).
-- No genealogy server, remote database, or third-party account is required, and no telemetry or background analytics are sent.
-- Export a GEDCOM 5.5.1 (`.ged`) file or full JSON backup at any time from **GEDCOM & Archive**.
-- Only the selected person summary or oral history paragraph you explicitly submit inside **AI Historian** is sent to your configured Nimi Runtime model.
+All operations fail closed when disconnected, unauthenticated, or given invalid arguments, and never expose raw JWT access or refresh tokens.
+
+## Data Handling, Security & Storage
+
+- **Scoped Main-Process Proxy** — All Gramps Web API traffic routes through `/_gramps_proxy/*` in the Electron main process, restricted strictly to your user-configured Gramps Web API origin. Unconfigured hosts, cloud metadata endpoints (`169.254.169.254`, `100.100.100.200`, `metadata.google.internal`, `fd00:ec2::254`), link-local addresses, and foreign origins are rejected with `403`. Bodyless cross-origin redirects strip `Authorization` and `Cookie` headers, and cross-origin redirects carrying a request body fail closed with `403` (zero bytes forwarded).
+- **Local App Storage** — Your configured server URL, metadata summary, allowlist, and optional encrypted session tokens are stored only inside the Nimi Host Electron profile under `userData/gramps-companion/` (`connection.json` and `proxy-allowlist.json`) with OS `safeStorage` encryption when available or owner-only (`0600`) file permissions.
+- **Zero Telemetry** — This companion sends no analytics or telemetry. Only explicit prompts you submit in **Genealogy Historian** send a compact read-only summary of live records to your configured Nimi Runtime `historian` model.
 
 ## Limitations
 
-- This local-first Nimi App runs entirely in the browser without a Gramps Web API Python backend, multi-user permissions, real-time server sync, DNA chromosome matching, or self-hosted tile map servers.
-- Very large family trees (tens of thousands of individuals) and binary media attachments are constrained by browser `localStorage` capacity; for huge multi-gigabyte archival databases, export GEDCOM 5.5.1 to Gramps Desktop.
-- Exported GEDCOM files and saved notes do not embed machine-readable AI provenance tags automatically; AI-authored stories are labeled inside the app as `AI Historian` notes.
+- Requires an already running self-hosted [Gramps Web API](https://www.grampsweb.org/) server reachable from this PC over HTTP (LAN/loopback) or HTTPS.
+- Server administration tasks such as initial server installation, Python/SQLite hosting, backup storage provisioning, and OIDC identity provider configuration remain managed by your Gramps Web server deployment.
+- **Genealogy Historian Copilot** requires a `text.generate` model configured for the `historian` slot in Nimi Center.
 
 ## Help & Upstream Project
 
-- Gramps Web Nimi adaptation & issue tracker: https://github.com/nimiplatform/gramps-web/issues
-- Upstream Gramps Web project (AGPL-3.0-or-later): https://github.com/gramps-project/gramps-web
+- Gramps Web Nimi companion issues & support: https://github.com/nimiplatform/gramps-web/issues
+- Upstream Gramps Web frontend (AGPL-3.0-or-later): https://github.com/gramps-project/gramps-web
 - Official Gramps Web documentation: https://www.grampsweb.org/
 - Gramps Desktop project: https://gramps-project.org/

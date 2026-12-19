@@ -1,0 +1,320 @@
+.gramps-nimi-fab {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 1040;
+  border: 1px solid rgba(62, 39, 35, 0.22);
+  border-radius: 999px;
+  background: #6d4c41;
+  color: #ffffff;
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 9px 15px;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.24);
+  cursor: pointer;
+  transition: transform 0.12s ease, background-color 0.12s ease;
+}
+
+.gramps-nimi-fab:hover {
+  background: #54382f;
+  transform: translateY(-1px);
+}
+
+.gramps-nimi-backdrop[hidden],
+.gramps-nimi-modal-backdrop[hidden] {
+  display: none;
+}
+
+.gramps-nimi-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1060;
+  background: rgba(15, 23, 42, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 16px;
+}
+
+.gramps-nimi-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1070;
+  background: rgba(15, 23, 42, 0.54);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.gramps-nimi-modal-card {
+  width: min(520px, 100%);
+  background: #ffffff;
+  color: #1f2937;
+  border-radius: 12px;
+  box-shadow: 0 24px 48px rgba(15, 23, 42, 0.32);
+  overflow: hidden;
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.gramps-nimi-panel {
+  width: min(640px, 100%);
+  max-height: 92vh;
+  background: #ffffff;
+  color: #1f2937;
+  border-radius: 12px;
+  box-shadow: 0 24px 48px rgba(15, 23, 42, 0.28);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  .gramps-nimi-panel,
+  .gramps-nimi-modal-card {
+    background: #1c1917;
+    color: #f5f5f4;
+  }
+}
+
+.gramps-nimi-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.28);
+}
+
+.gramps-nimi-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.gramps-nimi-subtitle {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  opacity: 0.78;
+}
+
+.gramps-nimi-close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 24px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 4px;
+}
+
+.gramps-nimi-body {
+  padding: 14px 20px 20px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.gramps-nimi-server-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.gramps-nimi-server-name {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.gramps-nimi-server-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.gramps-nimi-summary {
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: rgba(148, 163, 184, 0.14);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.gramps-nimi-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.25);
+  padding-bottom: 8px;
+}
+
+.gramps-nimi-tab {
+  border: 1px solid rgba(148, 163, 184, 0.42);
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 6px 12px;
+  cursor: pointer;
+}
+
+.gramps-nimi-tab-active {
+  background: #6d4c41;
+  border-color: #6d4c41;
+  color: #ffffff;
+}
+
+.gramps-nimi-search-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.gramps-nimi-label {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.gramps-nimi-text-input,
+.gramps-nimi-input {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid rgba(148, 163, 184, 0.5);
+  border-radius: 8px;
+  padding: 9px 11px;
+  font-size: 13px;
+  font-family: inherit;
+  background: transparent;
+  color: inherit;
+}
+
+.gramps-nimi-input {
+  resize: vertical;
+}
+
+.gramps-nimi-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.gramps-nimi-chip {
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+
+.gramps-nimi-chip:hover {
+  border-color: #6d4c41;
+}
+
+.gramps-nimi-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.gramps-nimi-btn {
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 7px 13px;
+  cursor: pointer;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.gramps-nimi-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.gramps-nimi-btn-primary {
+  background: #6d4c41;
+  color: #ffffff;
+}
+
+.gramps-nimi-btn-primary:hover:not(:disabled) {
+  background: #54382f;
+}
+
+.gramps-nimi-btn-secondary {
+  background: transparent;
+  border-color: rgba(148, 163, 184, 0.5);
+  color: inherit;
+}
+
+.gramps-nimi-btn-small {
+  background: transparent;
+  border-color: rgba(148, 163, 184, 0.5);
+  color: inherit;
+  font-size: 12px;
+  padding: 4px 9px;
+}
+
+.gramps-nimi-notice {
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: rgba(234, 179, 8, 0.16);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.gramps-nimi-notice-ok {
+  background: rgba(22, 163, 74, 0.16);
+  color: #166534;
+}
+
+.gramps-nimi-notice-error {
+  background: rgba(239, 68, 68, 0.16);
+  color: #b91c1c;
+}
+
+@media (prefers-color-scheme: dark) {
+  .gramps-nimi-notice-ok {
+    color: #86efac;
+  }
+
+  .gramps-nimi-notice-error {
+    color: #fecaca;
+  }
+}
+
+.gramps-nimi-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  opacity: 0.72;
+}
+
+.gramps-nimi-output {
+  margin: 0;
+  padding: 11px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.06);
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  flex-shrink: 0;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+@media (prefers-color-scheme: dark) {
+  .gramps-nimi-output {
+    background: rgba(15, 23, 42, 0.45);
+  }
+}

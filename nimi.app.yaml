@@ -1,53 +1,54 @@
 schema_version: 2
 manifest_role: submitted-input
 profile: standalone
-app_id: org.gramps-project.gramps-web
+app_id: io.github.nimiplatform.gramps-web
 public_slug: gramps-web
 carriers:
-  - managed-web
-  - web
+  - native
+surface_tone: auto
+access_mode: guest-preview
 locales:
   en:
     display_name: Gramps Web
-    summary: Local-first genealogy workbench with interactive ancestor, descendant, and hourglass family trees, timelines, hierarchical places, source citations, oral history stories, GEDCOM 5.5.1 import/export, and an on-demand AI Family Historian.
+    summary: Real Upstream Gramps Web Client packaged as a native Nimi Desktop companion connecting directly to your self-hosted Gramps Web API server via a scoped main-process proxy, with an on-demand AI Genealogy Historian Copilot and live cross-app genealogy integration.
   zh:
-    display_name: Gramps Web 家谱研究工作台
-    summary: 本地优先的家族谱系研究应用，提供交互式祖先/后代/沙漏家谱图、历史时间轴、层级地点、文献引证、口述家史、GEDCOM 5.5.1 导入导出，以及按需调用的 AI 家族史学家。
-surface_tone: auto
-access_mode: guest-preview
-routing_mode: spa
+    display_name: Gramps Web
+    summary: 原版 Gramps Web 官方前端打包为 Nimi 原生桌面伴侣应用，通过受控主进程代理直连您自建的 Gramps Web API 服务器，提供按需 AI 家谱史学家助手与实时跨应用家谱查询集成。
 app_access:
   - runtime.consume
   - integration.provide
 ai_slots:
   - slot_id: historian
     capability_contract: text.generate
-    label: AI Family Historian
-    description: Generates historically grounded ancestor biographies and era timelines, and extracts structured people, events, places, and family links from oral history stories or obituaries.
-    required: false
-remote_access:
-  mode: direct
+    label: Genealogy Historian Copilot
+    description: Drafts grounded biographical narratives, era timelines, and research-gap checklists from live Gramps Web API records without fabricating ancestors or mutating tree data.
+    required: true
 storage_policy:
-  kind: nimi-mediated-default
-build:
-  output_dir: dist/renderer
-  build_command: pnpm run build
-  test_command: pnpm run test:app
-  targets:
-    desktop-universal:
-      payload_path: dist/renderer
-      runtime_entry: payload/index.html
-      build_command: pnpm run build
-    web:
-      payload_path: dist-web
-      runtime_entry: payload/index.html
-      build_command: pnpm run build:web
+  kind: app-owned-os-storage
+  os_storage_disclosure:
+    - path_pattern: Electron userData within the Nimi host profile (gramps-companion/connection.json)
+      purpose: Stores your configured Gramps Web API server URL, verified server metadata summary, and optional encrypted session tokens used by the scoped main-process proxy and cross-app genealogy integration
+      expected_size_band: Under 64 KiB
+    - path_pattern: Electron userData within the Nimi host profile (gramps-companion/proxy-allowlist.json)
+      purpose: Machine-local allowlist restricting the main-process Gramps Web proxy strictly to your configured HTTP/HTTPS Gramps Web API server origin
+      expected_size_band: Under 64 KiB
 local_development:
   electron:
     renderer_origin: http://127.0.0.1:4461
-  web:
-    command: pnpm run dev:web
-    local_port: 4461
+    host_source_directory: src-electron
+build:
+  output_dir: dist
+  build_command: pnpm run build:electron:production
+  test_command: pnpm run test:app
+  targets:
+    windows-x86_64:
+      payload_path: dist-electron-package/gramps-web-nimi-shell-win32-x64
+      runtime_entry: payload/gramps-web-nimi-shell.exe
+      build_command: pnpm run build:electron:production
+    macos-aarch64:
+      payload_path: dist-electron-package/gramps-web-nimi-shell-darwin-arm64
+      runtime_entry: payload/gramps-web-nimi-shell.app/Contents/MacOS/gramps-web-nimi-shell
+      build_command: pnpm run build:electron:production
 safety_profile:
   intended_audience: general
   content_descriptors: []
@@ -58,15 +59,15 @@ safety_profile:
     subject_notice: not-applicable
     outputs:
       - modality: text
-        exposure: exportable
+        exposure: in-app-only
         publication_control: not-applicable
         in_product_notice: present
-        export_visible_marking: absent
+        export_visible_marking: not-applicable
         machine_readable_marking: absent
   data_practices:
-    publisher_direct_external_network: false
+    publisher_direct_external_network: true
     telemetry: []
-    third_party_account: none
+    third_party_account: required
     user_content_sharing: none
     commercial_features: []
     sensitive_data_categories: []

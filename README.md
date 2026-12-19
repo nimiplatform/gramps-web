@@ -1,31 +1,74 @@
-# Gramps Web (Nimi Local-First Edition)
+# Gramps Web &ndash; Frontend
 
-Local-first genealogical research workbench adapted from **[Gramps Web](https://www.grampsweb.org/)** (`gramps-project/gramps-web`) for the Nimi App platform (`managed-web` + `web`).
+Welcome to **Gramps Web**, a modern, feature-packed, free & open-source web app for browsing and collaboratively editing genealogical databases. Fully interoperable with the [Gramps](https://gramps-project.org) desktop application, Gramps Web brings your family history to the web, making it accessible from anywhere and easy to share.
 
-## Upstream Attribution & Baseline
 
-- **Upstream repository:** https://github.com/gramps-project/gramps-web
-- **Baseline commit:** `c6b0903` (*Break the lines of the relationship chart where they cross (#1809)*)
-- **Original author & license:** David M. Straub and Gramps Web contributors — **AGPL-3.0-or-later** (see `LICENSE`)
+## What is Gramps Web?
 
-## What This Adaptation Provides
+**Gramps Web** is a web-based application, ideally suited for collaborating with others to build your family tree together. It can be accessed from any mobile or portable web-enabled device. Gramps Web is free & open source software, with the privacy and control of your data a top priority.
 
-- **Zero-login local-first workbench** — Launches offline immediately with the seeded 4-generation *Lindholm–Vargas Family Archive* persisted in `localStorage`.
-- **Interactive SVG Family Trees** — Hourglass, Ancestor (Pedigree), and Descendant charts with zoom/pan, person inspector, quick parent/spouse/child linking, and BFS/LCA relationship calculator.
-- **Full Gramps Record Domains** — People (`Ixxxx`), Families (`Fxxxx`), Timeline/Events (`Exxxx`), Hierarchical Places (`Pxxxx`), Primary Sources & Citations (`Sxxxx`), and Oral History Stories (`Nxxxx`).
-- **GEDCOM 5.5.1 Import & Export** — Roundtrip `.ged` parser & serializer plus full JSON archive backup/restore.
-- **On-Demand AI Family Historian (`historian` slot)** — Narrative Biography & Era Context generator and Oral History/Obituary structured record extractor via Nimi Runtime (`text.generate`, cloud or local).
-- **Cross-App Integration (`gramps.genealogy.v1`)** — Passive read-only Nimi Integration provider exposing `list_people`, `get_person_family`, and `search_events`.
+Gramps Web is designed to be a companion to [Gramps Desktop](https://gramps-project.org), the leading open source genealogy desktop application.
 
-## Development Commands
+Key highlights of Gramps Web include:
 
-```bash
-pnpm install
-pnpm run dev:web       # Vite dev server on http://127.0.0.1:4461
-pnpm run test          # Vitest unit & lifecycle test suite
-pnpm run build         # managed-web production bundle (dist/renderer)
-pnpm run build:web     # web carrier bundle (dist-web)
-pnpm run sync          # Refresh Nimi App Tools managed files
-pnpm run check         # Validate manifest, AST boundaries, and bundles
-pnpm run pack          # Package .nimiapp archive
-```
+- 🌐 **Access Anywhere:** Browse and edit your family tree on any web-enabled device.
+- 🤝 **Collaborative Features:** Share and collaborate with family members in real-time.
+- 🔒 **Privacy First:** Advanced privacy controls ensure your data stays secure.
+- 🗺️ **Interactive Visualizations:** Family tree charts, dynamic maps, and more.
+- 🧩 **Bi-Directional Sync:** Seamlessly sync data between Gramps Web and Gramps Desktop.
+
+[Learn More at grampsweb.org ➡️](https://www.grampsweb.org/)
+
+
+## Features at a Glance
+
+- **Interactive Family Tree Charts:** Explore ancestor, descendant, fan, and hourglass charts with ease.
+- **Powerful Mapping Tools:** Visualize places on interactive maps, including custom overlays for historical maps.
+- **Integrated Blog:** Document your research in story format with images, all stored in the Gramps database.
+- **Advanced Search:** Search all record types with support for wildcards and logical operators.
+- **DNA & Chromosome Tools:** View DNA matches and analyze chromosome data.
+- **AI Chat Assistant:** Chat with your family tree, in your native language, powered by AI.
+- **Full Customization & Internationalization:** Switch between 40+ languages and export your data any time.
+
+
+## Screenshot
+
+![Screenshot of Gramps Web interface](screenshot.png)
+
+
+## Try It Out
+
+### [Live Demo](https://demo.grampsweb.org/)
+Experience Gramps Web with our demo deployment.
+
+Login credentials: `owner`, `editor`, `contributor`, or `member` (same as password).
+
+**Note:** some features (like AI chat) are not available in the demo deployment.
+
+
+## Documentation
+
+The documentation of Gramps Web is hosted at [www.grampsweb.org](https://www.grampsweb.org/):
+
+- **[Features](https://www.grampsweb.org/features/):** Explore the key capabilities of Gramps Web.
+- **[Install/Setup](https://www.grampsweb.org/install_setup/setup/):** Step-by-step guide to setting up Gramps Web.
+- **[Administration](https://www.grampsweb.org/administration/admin/):** Learn how to manage and maintain your Gramps Web instance.
+- **[User Guide](https://www.grampsweb.org/user-guide/):** Detailed instructions for everyday users.
+- **[Developers](https://www.grampsweb.org/development/dev/):** Dive into the codebase and technical details.
+- **[Contribute](https://www.grampsweb.org/contribute/contribute/):** Find out how you can support the project.
+- **[Get Help](https://www.grampsweb.org/help/help/):** Access support resources and FAQs.
+
+
+## Contribute
+
+We'd love your feedback and contributions! Star this repository, fork it, and join us in making family history more accessible to everyone. Check out the [contribution guidelines](https://github.com/gramps-project/gramps-web/blob/main/CONTRIBUTING.md) to get started.
+
+
+## Reporting issues
+
+Note that this GitHub repository contains the source code of the Gramps Web user interface (frontend). For issues with the server-side code, please see the [Gramps Web API](https://github.com/gramps-project/gramps-web-api) (backend) repository. See [Get Help](https://www.grampsweb.org/help/help/) for more details.
+
+## Roadmap
+
+Gramps Web does not follow a fixed-date roadmap. However, you can explore prioritized feature requests and ongoing development efforts via our [development board](https://github.com/orgs/gramps-project/projects/1/views/1). This board provides an up-to-date view of what the developers are working on and what's coming next. Note that the roadmap reflects the current priorities of existing developers, not a restriction on what can be contributed.
+
