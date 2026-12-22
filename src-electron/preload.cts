@@ -4,12 +4,12 @@ import { contextBridge, ipcRenderer } from 'electron';
 installNimiElectronRuntimeBridge({ contextBridge, ipcRenderer });
 
 contextBridge.exposeInMainWorld('grampsNimiHost', {
-  clearAuthSession: () => ipcRenderer.invoke('gramps:clear-auth-session'),
+  clearAuthSession: (connectionId?: string) =>
+    ipcRenderer.invoke('gramps:clear-auth-session', connectionId ? { connectionId } : undefined),
   connect: (serverUrl: string) => ipcRenderer.invoke('gramps:connect', { serverUrl }),
   disconnect: () => ipcRenderer.invoke('gramps:disconnect'),
   getConnection: () => ipcRenderer.invoke('gramps:get-connection'),
-  syncAuthSession: (tokens: { accessToken?: string | null; refreshToken?: string | null }) =>
-    ipcRenderer.invoke('gramps:sync-auth-session', tokens),
+  getReconnectHint: () => ipcRenderer.invoke('gramps:get-reconnect-hint'),
   testConnection: (serverUrl: string) =>
     ipcRenderer.invoke('gramps:test-connection', { serverUrl }),
 });

@@ -7,6 +7,7 @@ import type { NimiLocalAppTextMessage } from '@nimiplatform/sdk';
 
 export const HISTORIAN_SLOT_ID = 'historian';
 export const DEFAULT_GRAMPS_PROXY_BASE = '/_gramps_proxy';
+export const GRAMPS_CONNECTION_ID_HEADER = 'x-gramps-connection-id';
 
 export type HistorianMode = 'biography' | 'timeline' | 'research-gaps';
 
@@ -39,6 +40,23 @@ export interface GrampsFamilyBrief {
   readonly childCount: number;
 }
 
+export interface GrampsSourceBrief {
+  readonly handle: string;
+  readonly grampsId: string;
+  readonly title: string;
+  readonly author: string | null;
+  readonly pubinfo: string | null;
+}
+
+export interface GrampsCitationBrief {
+  readonly handle: string;
+  readonly grampsId: string;
+  readonly sourceHandle: string | null;
+  readonly sourceTitle: string | null;
+  readonly page: string | null;
+  readonly date: string | null;
+}
+
 export interface GrampsSearchHitBrief {
   readonly handle: string;
   readonly objectType: string;
@@ -59,6 +77,8 @@ export interface LiveGenealogyContext {
   readonly people: readonly GrampsPersonBrief[];
   readonly events: readonly GrampsEventBrief[];
   readonly families: readonly GrampsFamilyBrief[];
+  readonly sources?: readonly GrampsSourceBrief[];
+  readonly citations?: readonly GrampsCitationBrief[];
   readonly searchQuery: string;
   readonly searchHits: readonly GrampsSearchHitBrief[];
 }
@@ -181,6 +201,42 @@ function parseFamilyBrief(raw: unknown): GrampsFamilyBrief | null {
   };
 }
 
+function parseSourceBrief(raw: unknown): GrampsSourceBrief | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  const profile = asRecord(rec.profile);
+  const handle = asText(rec.handle, 128) ?? '';
+  const grampsId = asText(rec.gramps_id, 64) ?? '';
+  const title = asText(rec.title, 180) ?? asText(profile?.title, 180) ?? grampsId ?? handle;
+  if (!title) return null;
+  return {
+    handle,
+    grampsId,
+    title,
+    author: asText(rec.author, 140),
+    pubinfo: asText(rec.pubinfo, 160),
+  };
+}
+
+function parseCitationBrief(raw: unknown): GrampsCitationBrief | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  const profile = asRecord(rec.profile);
+  const extended = asRecord(rec.extended);
+  const extSource = asRecord(extended?.source);
+  const handle = asText(rec.handle, 128) ?? '';
+  const grampsId = asText(rec.gramps_id, 64) ?? '';
+  if (!handle && !grampsId) return null;
+  return {
+    handle,
+    grampsId,
+    sourceHandle: asText(rec.source_handle, 128),
+    sourceTitle: asText(extSource?.title, 180) ?? asText(profile?.source_title, 180),
+    page: asText(rec.page, 140) ?? asText(profile?.page, 140),
+    date: asText(profile?.date, 64),
+  };
+}
+
 function parseSearchHitBrief(raw: unknown): GrampsSearchHitBrief | null {
   const entry = asRecord(raw);
   if (!entry) return null;
@@ -244,6 +300,7 @@ async function fetchJsonSafe(
 export async function fetchLiveGenealogyContext(options: {
   readonly proxyBaseUrl?: string;
   readonly accessToken?: string | null;
+  readonly connectionId?: string | null;
   readonly searchQuery?: string;
   readonly focusGrampsId?: string | null;
   readonly fallbackServerName?: string;
@@ -256,6 +313,10 @@ export async function fetchLiveGenealogyContext(options: {
   const token = options.accessToken?.trim() ?? '';
   if (token) {
     headers.authorization = `Bearer ${token}`;
+  }
+  const connectionId = options.connectionId?.trim() ?? '';
+  if (connectionId) {
+    headers[GRAMPS_CONNECTION_ID_HEADER] = connectionId;
   }
 
   const metaRes = await fetchJsonSafe(`${proxyBase}/api/metadata/`, headers, fetchImpl, options.signal);
@@ -272,6 +333,8 @@ export async function fetchLiveGenealogyContext(options: {
       people: [],
       events: [],
       families: [],
+      sources: [],
+      citations: [],
       searchQuery: (options.searchQuery ?? '').trim(),
       searchHits: [],
     };
@@ -321,6 +384,18 @@ export async function fetchLiveGenealogyContext(options: {
       fetchImpl,
       options.signal,
     ),
+    fetchJsonSafe(
+      `${proxyBase}/api/sources/?locale=${encodeURIComponent(locale)}&page=1&pagesize=15`,
+      headers,
+      fetchImpl,
+      options.signal,
+    ),
+    fetchJsonSafe(
+      `${proxyBase}/api/citations/?locale=${encodeURIComponent(locale)}&extend=source_handle&page=1&pagesize=15`,
+      headers,
+      fetchImpl,
+      options.signal,
+    ),
   ];
 
   const hasSearch = searchQuery.length > 0;
@@ -353,8 +428,10 @@ export async function fetchLiveGenealogyContext(options: {
   const peopleRes = results[0]!;
   const eventsRes = results[1]!;
   const familiesRes = results[2]!;
-  const searchRes = hasSearch ? results[3] : null;
-  const focusRes = focusId ? results[hasSearch ? 4 : 3] : null;
+  const sourcesRes = results[3]!;
+  const citationsRes = results[4]!;
+  const searchRes = hasSearch ? results[5] : null;
+  const focusRes = focusId ? results[hasSearch ? 6 : 5] : null;
 
   const people = Array.isArray(peopleRes.data)
     ? peopleRes.data.map(parsePersonBrief).filter((item): item is GrampsPersonBrief => item !== null)
@@ -364,6 +441,12 @@ export async function fetchLiveGenealogyContext(options: {
     : [];
   const families = Array.isArray(familiesRes.data)
     ? familiesRes.data.map(parseFamilyBrief).filter((item): item is GrampsFamilyBrief => item !== null)
+    : [];
+  const sources = sourcesRes.ok && Array.isArray(sourcesRes.data)
+    ? sourcesRes.data.map(parseSourceBrief).filter((item): item is GrampsSourceBrief => item !== null)
+    : [];
+  const citations = citationsRes.ok && Array.isArray(citationsRes.data)
+    ? citationsRes.data.map(parseCitationBrief).filter((item): item is GrampsCitationBrief => item !== null)
     : [];
   const searchHits = searchRes && Array.isArray(searchRes.data)
     ? searchRes.data.map(parseSearchHitBrief).filter((item): item is GrampsSearchHitBrief => item !== null)
@@ -384,6 +467,8 @@ export async function fetchLiveGenealogyContext(options: {
     people,
     events,
     families,
+    sources,
+    citations,
     searchQuery,
     searchHits,
   };
@@ -435,6 +520,31 @@ export function buildHistorianMessages(
         .join('\n')
     : '- (no family records loaded)';
 
+  const sourceList = context.sources ?? [];
+  const citationList = context.citations ?? [];
+  const sourceLines = sourceList.length > 0
+    ? [
+        'Live Sources from Gramps Web API (/api/sources/):',
+        ...sourceList
+          .slice(0, 12)
+          .map(
+            (s) =>
+              `- [${s.grampsId || s.handle}] ${s.title}${s.author ? ` | author: ${s.author}` : ''}${s.pubinfo ? ` | pub: ${s.pubinfo}` : ''}`,
+          ),
+      ].join('\n')
+    : '';
+  const citationLines = citationList.length > 0
+    ? [
+        'Live Citations from Gramps Web API (/api/citations/):',
+        ...citationList
+          .slice(0, 15)
+          .map(
+            (c) =>
+              `- [${c.grampsId || c.handle}] ${c.sourceTitle ?? c.sourceHandle ?? 'Source'}${c.page ? ` | p. ${c.page}` : ''}${c.date ? ` | date: ${c.date}` : ''}`,
+          ),
+      ].join('\n')
+    : '';
+
   const searchLines = context.searchHits.length > 0
     ? [
         `Live search results for "${context.searchQuery}":`,
@@ -477,6 +587,8 @@ export function buildHistorianMessages(
     '',
     'Live Families from Gramps Web API (/api/families/):',
     familyLines,
+    ...(sourceLines ? ['', sourceLines] : []),
+    ...(citationLines ? ['', citationLines] : []),
     ...(searchLines ? ['', searchLines] : []),
   ]
     .filter((line) => line !== undefined)
@@ -538,7 +650,7 @@ export async function runHistorianCopilotStream(options: {
   const cancelStream = (): void => {
     if (canceled) return;
     canceled = true;
-    void Promise.resolve(stream.cancel()).catch(() => undefined);
+    Promise.resolve(stream.cancel()).catch(() => undefined);
   };
 
   options.signal?.addEventListener('abort', cancelStream, { once: true });

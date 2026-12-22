@@ -2,6 +2,7 @@ import type { NimiElectronAppBusinessServices } from '@nimiplatform/kit/shell/el
 import type { NimiIntegrationProviderCall } from '@nimiplatform/sdk/app';
 import {
   encodeGrampsProxyBaseUrl,
+  GRAMPS_CONNECTION_ID_HEADER,
   handleGrampsProxyRequest,
   INTERNAL_GRAMPS_COMPANION_ORIGIN,
   type GrampsConnectionStore,
@@ -202,6 +203,28 @@ function summarizeSearchRecord(rawItem: unknown): Record<string, unknown> | null
     title = asNonEmptyString(profile?.name, 160) ?? asNonEmptyString(obj.title, 160) ?? grampsId ?? 'Place';
     placeName = title;
     subtitle = asNonEmptyString(profile?.type, 80) ?? '';
+  } else if (objectType === 'source') {
+    title =
+      asNonEmptyString(obj.title, 180)
+      ?? asNonEmptyString(profile?.title, 180)
+      ?? grampsId
+      ?? handle
+      ?? 'Source';
+    subtitle = [asNonEmptyString(obj.author, 140), asNonEmptyString(obj.pubinfo, 140)]
+      .filter(Boolean)
+      .join(' · ');
+  } else if (objectType === 'citation') {
+    const extended = asRecord(obj.extended);
+    const sourceObj = asRecord(extended?.source);
+    const sourceTitle =
+      asNonEmptyString(sourceObj?.title, 160)
+      ?? asNonEmptyString(profile?.source_title, 160)
+      ?? asNonEmptyString(obj.title, 160);
+    const page = asNonEmptyString(obj.page, 140) ?? asNonEmptyString(profile?.page, 140);
+    title = sourceTitle || grampsId || handle || 'Citation';
+    subtitle = [page ? `p. ${page}` : '', asNonEmptyString(profile?.date, 64)]
+      .filter(Boolean)
+      .join(' · ');
   } else {
     title =
       asNonEmptyString(obj.title, 180)
@@ -235,19 +258,31 @@ export class GrampsGenealogyCompanion {
   private readonly lifetime = new AbortController();
   private target?: string;
   private readonly active = new Map<string, AbortController>();
+  private readonly integration: GrampsGenealogyIntegrationClient;
+  private readonly connectionStore: GrampsConnectionStore;
+  private readonly allowlist: GrampsServerOriginAllowlist;
+  private readonly fetchImpl?: typeof fetch;
 
   constructor(
-    private readonly integration: GrampsGenealogyIntegrationClient,
-    private readonly connectionStore: GrampsConnectionStore,
-    private readonly allowlist: GrampsServerOriginAllowlist,
-    private readonly fetchImpl?: typeof fetch,
-  ) {}
+    integration: GrampsGenealogyIntegrationClient,
+    connectionStore: GrampsConnectionStore,
+    allowlist: GrampsServerOriginAllowlist,
+    fetchImpl?: typeof fetch,
+  ) {
+    this.integration = integration;
+    this.connectionStore = connectionStore;
+    this.allowlist = allowlist;
+    this.fetchImpl = fetchImpl;
+  }
 
   getTargetRef(): string | undefined {
     return this.target;
   }
 
   async serve(): Promise<void> {
+    if (this.lifetime.signal.aborted) {
+      return;
+    }
     const registration = await this.integration.registerProvider({
       integrationId: GRAMPS_GENEALOGY_INTEGRATION_ID,
       displayName: GRAMPS_GENEALOGY_INTEGRATION_DISPLAY_NAME,
@@ -267,7 +302,7 @@ export class GrampsGenealogyCompanion {
           this.active.get(canceledCallId)?.abort();
         }
         for (const call of batch.calls) {
-          void this.handleCall(call).catch(() => {
+          this.handleCall(call).catch(() => {
             // Invalidated sessions cannot deliver completions.
           });
         }
@@ -294,10 +329,10 @@ export class GrampsGenealogyCompanion {
   private async tryRefreshSession(
     serverUrl: string,
     serverOrigin: string,
+    connectionId: string,
     signal: AbortSignal,
   ): Promise<boolean> {
-    const refreshToken = this.connectionStore.getRefreshTokenForOrigin(serverOrigin);
-    if (!refreshToken) {
+    if (!this.connectionStore.getRefreshTokenForOrigin(serverOrigin, connectionId)) {
       return false;
     }
     const proxyBase = encodeGrampsProxyBaseUrl(serverUrl, INTERNAL_GRAMPS_COMPANION_ORIGIN);
@@ -305,33 +340,45 @@ export class GrampsGenealogyCompanion {
       method: 'POST',
       headers: {
         accept: 'application/json',
-        authorization: `Bearer ${refreshToken}`,
         'content-type': 'application/json',
         origin: INTERNAL_GRAMPS_COMPANION_ORIGIN,
+        [GRAMPS_CONNECTION_ID_HEADER]: connectionId,
       },
       signal,
     });
 
+    let refreshed = false;
     const resp = await handleGrampsProxyRequest(refreshReq, {
       allowlist: this.allowlist,
       fetchImpl: this.fetchImpl,
+      getActiveConnectionId: () => this.connectionStore.getActiveConnectionId(),
+      getActiveServerBasePath: (origin) => this.connectionStore.getBasePathnameForOrigin(origin),
+      getActiveServerOrigin: () => this.connectionStore.getActiveServerOrigin(),
+      getRefreshAuthHeadersForOrigin: (origin, connId) =>
+        this.connectionStore.getRefreshAuthHeadersForOrigin(origin, connId),
+      onTokenResponse: async (origin, connId, tokens) => {
+        if (!tokens.accessToken) {
+          return false;
+        }
+        refreshed = await this.connectionStore.updateSessionTokens(
+          origin,
+          {
+            accessToken: tokens.accessToken,
+            ...(tokens.refreshToken ? { refreshToken: tokens.refreshToken } : {}),
+            ...(tokens.idToken ? { idToken: tokens.idToken } : {}),
+          },
+          connId,
+        );
+        return refreshed;
+      },
+      redactTokenResponses: true,
       rendererOrigin: INTERNAL_GRAMPS_COMPANION_ORIGIN,
+      requireConnectionId: true,
       signal,
       timeoutMs: 15_000,
     });
 
-    if (!resp.ok) {
-      return false;
-    }
-    const payload = asRecord(await resp.json().catch(() => null));
-    const newAccessToken = asNonEmptyString(payload?.access_token, 8192);
-    if (!newAccessToken) {
-      return false;
-    }
-    await this.connectionStore.updateSessionTokens(serverOrigin, {
-      accessToken: newAccessToken,
-    });
-    return true;
+    return resp.ok && refreshed;
   }
 
   private async requestConnectedGramps(
@@ -354,6 +401,7 @@ export class GrampsGenealogyCompanion {
 
     const proxyBase = encodeGrampsProxyBaseUrl(profile.serverUrl, INTERNAL_GRAMPS_COMPANION_ORIGIN);
     const requestUrl = `${proxyBase}${apiPathWithQuery.startsWith('/') ? apiPathWithQuery : `/${apiPathWithQuery}`}`;
+    const expectedConnectionId = profile.connectionId;
 
     const runFetch = () =>
       handleGrampsProxyRequest(
@@ -362,24 +410,41 @@ export class GrampsGenealogyCompanion {
           headers: {
             accept: 'application/json',
             origin: INTERNAL_GRAMPS_COMPANION_ORIGIN,
+            [GRAMPS_CONNECTION_ID_HEADER]: expectedConnectionId,
           },
           signal,
         }),
         {
           allowlist: this.allowlist,
           fetchImpl: this.fetchImpl,
-          getAuthHeadersForOrigin: (origin) => this.connectionStore.getAuthHeadersForOrigin(origin),
+          getActiveConnectionId: () => this.connectionStore.getActiveConnectionId(),
+          getActiveServerBasePath: (origin) => this.connectionStore.getBasePathnameForOrigin(origin),
+          getActiveServerOrigin: () => this.connectionStore.getActiveServerOrigin(),
+          getAuthHeadersForOrigin: (origin, connId) =>
+            this.connectionStore.getAuthHeadersForOrigin(origin, connId),
           rendererOrigin: INTERNAL_GRAMPS_COMPANION_ORIGIN,
+          requireConnectionId: true,
           signal,
           timeoutMs: 15_000,
         },
       );
 
     let resp = await runFetch();
-    if (resp.status === 401 && await this.tryRefreshSession(profile.serverUrl, profile.serverOrigin, signal)) {
+    if (
+      resp.status === 401
+      && (await this.tryRefreshSession(
+        profile.serverUrl,
+        profile.serverOrigin,
+        expectedConnectionId,
+        signal,
+      ))
+    ) {
       resp = await runFetch();
     }
 
+    if (resp.status === 409) {
+      throw new Error('GRAMPS_NOT_CONNECTED');
+    }
     if (resp.status === 401 || resp.status === 403) {
       throw new Error('GRAMPS_AUTH_REQUIRED');
     }

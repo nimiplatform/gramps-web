@@ -15,7 +15,14 @@ import { existsSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { GrampsGenealogyCompanion } from './gramps-genealogy-companion.js';
+import {
+  clearGrampsAuthSessionWithEpoch,
+  connectGrampsServerWithEpoch,
+  createGrampsHostSessionState,
+  disconnectGrampsServerWithEpoch,
+  handleGrampsSessionInvalidated,
+  handleGrampsSessionReady,
+} from './gramps-host-controller.js';
 import {
   buildGrampsConfigJs,
   DEFAULT_GRAMPS_BACKEND_URL,
@@ -27,7 +34,6 @@ import {
   GrampsServerOriginAllowlist,
   handleGrampsProxyRequest,
   isGrampsProxyPathname,
-  toPublicGrampsConnectionProfile,
   verifyGrampsServerConnection,
   type GrampsSecretCipher,
 } from './gramps-proxy.js';
@@ -85,7 +91,8 @@ let resettingRenderer = false;
 let quitting = false;
 let allowlist: GrampsServerOriginAllowlist | undefined;
 let connectionStore: GrampsConnectionStore | undefined;
-let companion: GrampsGenealogyCompanion | undefined;
+// Tracks connectionMutationEpoch, in-flight connect abort, and active companion session.
+const hostSessionState = createGrampsHostSessionState();
 
 app.setName('Gramps Web');
 if (process.platform === 'win32') {
@@ -176,7 +183,7 @@ function shouldServeSpaIndexFallback(request: Request, pathname: string): boolea
   return true;
 }
 
-void app.whenReady().then(async () => {
+app.whenReady().then(async () => {
   if (process.platform === 'darwin' && !IS_PRODUCTION_BUNDLE && windowIcon) {
     app.dock?.setIcon(windowIcon);
   }
@@ -202,26 +209,19 @@ void app.whenReady().then(async () => {
     chromeHost,
     ipcMain,
     onSessionReady: (services) => {
-      companion?.stop();
-      if (!connectionStore || !allowlist) {
-        return;
-      }
-      const nextCompanion = new GrampsGenealogyCompanion(
-        services.integration,
+      handleGrampsSessionReady(hostSessionState, {
+        integration: services.integration,
         connectionStore,
         allowlist,
-      );
-      companion = nextCompanion;
-      void nextCompanion.serve().catch((error: unknown) => {
-        process.stderr.write(
-          `[gramps-genealogy-companion] ${error instanceof Error ? error.message : 'Unavailable'}\n`,
-        );
+        onError: (error: unknown) => {
+          process.stderr.write(
+            `[gramps-genealogy-companion] ${error instanceof Error ? error.message : 'Unavailable'}\n`,
+          );
+        },
       });
     },
-    onSessionInvalidated: () => {
-      companion?.stop();
-      companion = undefined;
-      resetAccountScopedRenderer();
+    onSessionInvalidated: (cause) => {
+      handleGrampsSessionInvalidated(hostSessionState, cause, resetAccountScopedRenderer);
     },
   });
 
@@ -239,6 +239,11 @@ void app.whenReady().then(async () => {
     };
   });
 
+  ipcMain.handle('gramps:get-reconnect-hint', async (event) => {
+    assertAllowedIpcSender(event);
+    return connectionStore?.getReconnectHint() ?? null;
+  });
+
   ipcMain.handle('gramps:test-connection', async (event, payload: { serverUrl?: unknown }) => {
     assertAllowedIpcSender(event);
     const serverUrl = typeof payload?.serverUrl === 'string' ? payload.serverUrl : '';
@@ -251,61 +256,30 @@ void app.whenReady().then(async () => {
       throw new Error('Gramps Web connection store is not initialized.');
     }
     const serverUrl = typeof payload?.serverUrl === 'string' ? payload.serverUrl : '';
-    const verified = await verifyGrampsServerConnection({ serverUrl });
-    const saved = await connectionStore.save({
-      serverUrl: verified.serverUrl,
-      serverName: verified.serverName,
-      grampsVersion: verified.grampsVersion,
-      webApiVersion: verified.webApiVersion,
-      databaseType: verified.databaseType,
-      locale: verified.locale,
-      requiresAuth: verified.requiresAuth,
+    return connectGrampsServerWithEpoch(hostSessionState, {
+      connectionStore,
+      serverUrl,
     });
-    const pub = toPublicGrampsConnectionProfile(saved);
-    return {
-      ...pub,
-      proxyBaseUrl: GRAMPS_PROXY_PREFIX,
-    };
   });
 
   ipcMain.handle('gramps:disconnect', async (event) => {
     assertAllowedIpcSender(event);
-    await connectionStore?.clear();
+    await disconnectGrampsServerWithEpoch(hostSessionState, connectionStore);
     return { ok: true };
   });
 
   ipcMain.handle(
-    'gramps:sync-auth-session',
-    async (
-      event,
-      payload: { accessToken?: unknown; refreshToken?: unknown } | null | undefined,
-    ) => {
+    'gramps:clear-auth-session',
+    async (event, payload?: { connectionId?: unknown } | null) => {
       assertAllowedIpcSender(event);
-      const current = connectionStore?.get();
-      if (!current || !connectionStore) {
-        return { ok: false };
-      }
-      const accessToken =
-        typeof payload?.accessToken === 'string' && payload.accessToken.trim()
-          ? payload.accessToken.trim()
-          : null;
-      const refreshToken =
-        typeof payload?.refreshToken === 'string' && payload.refreshToken.trim()
-          ? payload.refreshToken.trim()
-          : null;
-      await connectionStore.updateSessionTokens(current.serverOrigin, {
-        accessToken,
-        refreshToken,
-      });
+      const expectedConnectionId =
+        typeof payload?.connectionId === 'string' && payload.connectionId.trim()
+          ? payload.connectionId.trim()
+          : undefined;
+      await clearGrampsAuthSessionWithEpoch(connectionStore, expectedConnectionId);
       return { ok: true };
     },
   );
-
-  ipcMain.handle('gramps:clear-auth-session', async (event) => {
-    assertAllowedIpcSender(event);
-    await connectionStore?.clearSessionTokens();
-    return { ok: true };
-  });
 
   const baseDir = path.join(appRoot, 'dist');
 
@@ -324,11 +298,24 @@ void app.whenReady().then(async () => {
       }
       return handleGrampsProxyRequest(request, {
         allowlist,
+        getActiveConnectionId: () => connectionStore?.getActiveConnectionId() ?? null,
+        getActiveServerBasePath: (origin) =>
+          connectionStore?.getBasePathnameForOrigin(origin) ?? null,
+        getActiveServerOrigin: () => connectionStore?.getActiveServerOrigin() ?? null,
         getActiveServerUrl: () => connectionStore?.get()?.serverUrl ?? null,
-        onTokenResponse: (targetOrigin, tokens) => {
-          void connectionStore?.updateSessionTokens(targetOrigin, tokens).catch(() => undefined);
-        },
+        getAuthHeadersForOrigin: (origin, connId) =>
+          connectionStore?.getAuthHeadersForOrigin(origin, connId) ?? null,
+        getIdTokenForOrigin: (origin, connId) =>
+          connectionStore?.getIdTokenForOrigin(origin, connId) ?? null,
+        getRefreshAuthHeadersForOrigin: (origin, connId) =>
+          connectionStore?.getRefreshAuthHeadersForOrigin(origin, connId) ?? null,
+        onTokenResponse: async (targetOrigin, connId, tokens) =>
+          connectionStore
+            ? connectionStore.updateSessionTokens(targetOrigin, tokens, connId)
+            : false,
+        redactTokenResponses: true,
         rendererOrigin: renderer.origin,
+        requireConnectionIdForMutations: true,
       });
     }
 
@@ -385,7 +372,7 @@ void app.whenReady().then(async () => {
   await createMainWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      void createMainWindow();
+      createMainWindow().catch(() => undefined);
     }
   });
 });
@@ -402,8 +389,11 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => {
   quitting = true;
-  companion?.stop();
-  companion = undefined;
+  hostSessionState.connectionMutationEpoch += 1;
+  hostSessionState.activeConnectAbort?.abort();
+  hostSessionState.activeConnectAbort = undefined;
+  hostSessionState.companion?.stop();
+  hostSessionState.companion = undefined;
 });
 
 async function createMainWindow(): Promise<void> {
@@ -426,7 +416,7 @@ async function createMainWindow(): Promise<void> {
   chromeHost.bindWindow(win);
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (isSafeExternalUrl(url)) {
-      void shell.openExternal(url);
+      shell.openExternal(url).catch(() => undefined);
     }
     return { action: 'deny' };
   });
@@ -439,7 +429,7 @@ async function createMainWindow(): Promise<void> {
       ) {
         event.preventDefault();
         if (parsed.origin !== renderer.origin && isSafeExternalUrl(targetUrl)) {
-          void shell.openExternal(targetUrl);
+          shell.openExternal(targetUrl).catch(() => undefined);
         }
       }
     } catch {
@@ -507,7 +497,7 @@ function resetAccountScopedRenderer(): void {
     for (const win of windows) {
       win.destroy();
     }
-    void createMainWindow().catch((error: unknown) => {
+    createMainWindow().catch((error: unknown) => {
       process.stderr.write(
         `[nimi-app-session-reset] ${error instanceof Error ? error.message : String(error)}\n`,
       );

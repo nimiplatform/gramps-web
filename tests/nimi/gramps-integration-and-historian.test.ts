@@ -102,7 +102,9 @@ describe('Gramps Web cross-app integration (io.github.nimiplatform.gramps-web.ge
     expect(metadataResult.serverName).toBe('Henschel Family Archive');
     expect(metadataResult.grampsVersion).toBe('5.2.4');
     expect(metadataResult.webApiVersion).toBe('2.9.1');
-    expect((metadataResult.objectCounts as Record<string, number>).people).toBe(3);
+    expect((metadataResult.objectCounts as Record<string, number>).people).toBe(4);
+    expect((metadataResult.objectCounts as Record<string, number>).sources).toBe(2);
+    expect((metadataResult.objectCounts as Record<string, number>).citations).toBe(2);
 
     const serializedMeta = JSON.stringify(metadataResult);
     expect(serializedMeta).not.toContain(server.accessToken);
@@ -112,15 +114,29 @@ describe('Gramps Web cross-app integration (io.github.nimiplatform.gramps-web.ge
     server.setRejectInitialAccessToken(true);
     const searchResult = await companion.executeOperation(
       GENEALOGY_SEARCH_RECORDS_OP,
-      JSON.stringify({ query: 'Henschel', objectTypes: ['person', 'event'], limit: 10 }),
+      JSON.stringify({
+        query: 'Lübeck',
+        objectTypes: ['person', 'event', 'source', 'citation'],
+        limit: 10,
+      }),
       controller.signal,
     );
-    expect(searchResult.count).toBeGreaterThanOrEqual(3);
-    const records = searchResult.records as Array<{ objectType: string; title: string }>;
+    expect(searchResult.count).toBeGreaterThanOrEqual(4);
+    const records = searchResult.records as Array<{
+      objectType: string;
+      title: string;
+      subtitle: string;
+    }>;
     expect(records.some((r) => r.objectType === 'person' && r.title.includes('Clara Henschel'))).toBe(
       true,
     );
     expect(records.some((r) => r.objectType === 'event')).toBe(true);
+    expect(
+      records.some((r) => r.objectType === 'source' && r.title.includes('Baptism Register')),
+    ).toBe(true);
+    expect(
+      records.some((r) => r.objectType === 'citation' && r.subtitle.includes('fol. 42, entry 118')),
+    ).toBe(true);
 
     const serializedSearch = JSON.stringify(searchResult);
     expect(serializedSearch).not.toContain(server.accessToken);
@@ -279,11 +295,19 @@ describe('AI Genealogy Historian Copilot (historian slot)', () => {
     }
   });
 
-  it('reads live people/events/families/search via scoped proxy, constructs grounded prompts, and streams via historian slot', async () => {
+  it('reads live people/events/families/sources/citations/search via main-process-authenticated scoped proxy, constructs grounded prompts, and streams via historian slot', async () => {
     const server = await startGrampsWireTestServer({ requireAuthForMetadata: true });
     cleanups.push(() => server.close());
 
     const allowlist = new GrampsServerOriginAllowlist(null, [server.origin]);
+    const store = new GrampsConnectionStore(null, allowlist);
+    const saved = await store.save({
+      serverUrl: server.origin,
+      serverName: 'Henschel Family Archive',
+      requiresAuth: true,
+      accessToken: server.accessToken,
+      refreshToken: server.refreshToken,
+    });
     const proxyFetch: typeof fetch = async (input, init) => {
       const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       const absoluteUrl = rawUrl.startsWith('/')
@@ -291,7 +315,11 @@ describe('AI Genealogy Historian Copilot (historian slot)', () => {
         : rawUrl;
       return handleGrampsProxyRequest(new Request(absoluteUrl, init), {
         allowlist,
-        getActiveServerUrl: () => server.origin,
+        getActiveConnectionId: () => store.getActiveConnectionId(),
+        getActiveServerBasePath: (origin) => store.getBasePathnameForOrigin(origin),
+        getActiveServerOrigin: () => store.getActiveServerOrigin(),
+        getActiveServerUrl: () => store.get()?.serverUrl ?? null,
+        getAuthHeadersForOrigin: (origin, connId) => store.getAuthHeadersForOrigin(origin, connId),
         rendererOrigin: INTERNAL_GRAMPS_COMPANION_ORIGIN,
       });
     };
@@ -300,7 +328,7 @@ describe('AI Genealogy Historian Copilot (historian slot)', () => {
     expect(extractFocusPersonIdFromPath('/people')).toBeNull();
 
     const context = await fetchLiveGenealogyContext({
-      accessToken: server.accessToken,
+      connectionId: saved.connectionId,
       focusGrampsId: 'I0001',
       searchQuery: 'Lübeck',
       fetchImpl: proxyFetch,
@@ -310,9 +338,11 @@ describe('AI Genealogy Historian Copilot (historian slot)', () => {
     expect(context.serverName).toBe('Henschel Family Archive');
     expect(context.focusPerson?.grampsId).toBe('I0001');
     expect(context.focusPerson?.fullName).toBe('Clara Henschel');
-    expect(context.people).toHaveLength(3);
+    expect(context.people).toHaveLength(4);
     expect(context.events).toHaveLength(3);
     expect(context.families).toHaveLength(1);
+    expect(context.sources).toHaveLength(2);
+    expect(context.citations).toHaveLength(2);
     expect(context.searchHits.length).toBeGreaterThan(0);
 
     // Verify grounded prompt contents and anti-hallucination guardrails across modes
@@ -321,6 +351,8 @@ describe('AI Genealogy Historian Copilot (historian slot)', () => {
     expect(bioMessages[0]?.text).toContain('Clara Henschel');
     expect(bioMessages[0]?.text).toContain('1884-04-12');
     expect(bioMessages[0]?.text).toContain('Lübeck, Germany');
+    expect(bioMessages[0]?.text).toContain('Lübeck Parish Baptism Register 1880-1890');
+    expect(bioMessages[0]?.text).toContain('fol. 42, entry 118');
     expect(bioMessages[0]?.text).toContain('NEVER invent ancestors');
     expect(bioMessages[0]?.text).toContain('strictly read-only');
     expect(bioMessages[0]?.text).not.toContain(server.accessToken);

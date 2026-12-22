@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { jwtDecode } from 'jwt-decode';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   buildGrampsConfigJs,
@@ -11,17 +12,36 @@ import {
 } from '../../src-electron/gramps-html';
 import {
   encodeGrampsProxyBaseUrl,
+  GRAMPS_CONNECTION_ID_HEADER,
   GRAMPS_PROXY_PREFIX,
   GrampsConnectionStore,
   GrampsServerOriginAllowlist,
   handleGrampsProxyRequest,
   INTERNAL_GRAMPS_COMPANION_ORIGIN,
+  RENDERER_REFRESH_TOKEN_SENTINEL,
   verifyGrampsServerConnection,
+  type GrampsSecretCipher,
 } from '../../src-electron/gramps-proxy';
 import { startGrampsWireTestServer } from './gramps-test-server';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const distDir = path.join(repoRoot, 'dist');
+
+function createMockSafeStorageCipher(available = true): GrampsSecretCipher {
+  const prefix = 'safeStorage-v1:';
+  return {
+    isAvailable: () => available,
+    encrypt: (plaintext: string) =>
+      Buffer.from(`${prefix}${plaintext}`, 'utf8').toString('base64'),
+    decrypt: (ciphertext: string) => {
+      const decoded = Buffer.from(ciphertext, 'base64').toString('utf8');
+      if (!decoded.startsWith(prefix)) {
+        throw new Error('Corrupt ciphertext');
+      }
+      return decoded.slice(prefix.length);
+    },
+  };
+}
 
 describe('Real upstream Gramps Web build artifacts & HTML bootstrap injection', () => {
   it('verifies built real upstream gramps-web dist/ index.html, JS bundles, config.js, and Nimi overlay assets', async () => {
@@ -41,7 +61,11 @@ describe('Real upstream Gramps Web build artifacts & HTML bootstrap injection', 
 
     // Upstream Rollup must have emitted real JS bundle files referencing '/_gramps_proxy'
     const jsBundles = readdirSync(distDir).filter(
-      (name) => name.endsWith('.js') && name !== 'config.js' && name !== 'sw.js' && name !== 'maplibre-gl-worker.js',
+      (name) =>
+        name.endsWith('.js')
+        && name !== 'config.js'
+        && name !== 'sw.js'
+        && name !== 'maplibre-gl-worker.js',
     );
     expect(jsBundles.length).toBeGreaterThan(0);
 
@@ -86,7 +110,7 @@ describe('Real upstream Gramps Web build artifacts & HTML bootstrap injection', 
   });
 });
 
-describe('Gramps Web API wire protocol through scoped main-process proxy', () => {
+describe('Gramps Web API wire protocol, kinship, citations & permissions through scoped main-process proxy', () => {
   const cleanups: Array<() => Promise<void>> = [];
 
   afterEach(async () => {
@@ -96,7 +120,7 @@ describe('Gramps Web API wire protocol through scoped main-process proxy', () =>
     }
   });
 
-  it('verifies GET /api/metadata/, POST /api/token/, GET /api/people/, /api/families/, /api/events/, /api/places/, and /api/search/ through /_gramps_proxy', async () => {
+  it('redacts real JWTs to main-process custody, searches people, reads kinship relationships & source citations, and reloads encrypted credentials', async () => {
     const server = await startGrampsWireTestServer({ requireAuthForMetadata: true });
     cleanups.push(() => server.close());
 
@@ -109,7 +133,7 @@ describe('Gramps Web API wire protocol through scoped main-process proxy', () =>
     expect(verifiedAuthRequired.requiresAuth).toBe(true);
     expect(verifiedAuthRequired.metadataStatus).toBe(401);
 
-    // Also verifies open / authenticated GET /api/metadata/ (200 JSON)
+    // Also verifies authenticated GET /api/metadata/ (200 JSON)
     const verifiedWithToken = await verifyGrampsServerConnection({
       serverUrl: server.origin,
       accessToken: server.accessToken,
@@ -120,12 +144,13 @@ describe('Gramps Web API wire protocol through scoped main-process proxy', () =>
     expect(verifiedWithToken.webApiVersion).toBe('2.9.1');
     expect(verifiedWithToken.databaseType).toBe('sqlite');
 
-    // 2. Persist connection & allowlist under companion directory
+    // 2. Persist connection & allowlist with safeStorage cipher
     const allowlistPath = path.join(tempDir, 'proxy-allowlist.json');
     const connectionPath = path.join(tempDir, 'connection.json');
+    const cipher = createMockSafeStorageCipher(true);
     const allowlist = new GrampsServerOriginAllowlist(allowlistPath);
-    const store = new GrampsConnectionStore(connectionPath, allowlist);
-    await store.save({
+    const store = new GrampsConnectionStore(connectionPath, allowlist, cipher);
+    const saved = await store.save({
       serverUrl: verifiedWithToken.serverUrl,
       serverName: verifiedWithToken.serverName,
       grampsVersion: verifiedWithToken.grampsVersion,
@@ -141,23 +166,37 @@ describe('Gramps Web API wire protocol through scoped main-process proxy', () =>
 
     const proxyOptions = {
       allowlist,
+      getActiveConnectionId: () => store.getActiveConnectionId(),
+      getActiveServerBasePath: (origin: string) => store.getBasePathnameForOrigin(origin),
+      getActiveServerOrigin: () => store.getActiveServerOrigin(),
       getActiveServerUrl: () => store.get()?.serverUrl ?? null,
-      onTokenResponse: (
+      getAuthHeadersForOrigin: (origin: string, connId?: string | null) =>
+        store.getAuthHeadersForOrigin(origin, connId),
+      getRefreshAuthHeadersForOrigin: (origin: string, connId?: string | null) =>
+        store.getRefreshAuthHeadersForOrigin(origin, connId),
+      onTokenResponse: async (
         targetOrigin: string,
-        tokens: { readonly accessToken: string; readonly refreshToken?: string | null },
-      ) => {
-        void store.updateSessionTokens(targetOrigin, tokens);
-      },
+        connId: string | null,
+        tokens: {
+          readonly accessToken?: string | null;
+          readonly refreshToken?: string | null;
+          readonly idToken?: string | null;
+        },
+      ) => store.updateSessionTokens(targetOrigin, tokens, connId),
+      redactTokenResponses: true,
       rendererOrigin: INTERNAL_GRAMPS_COMPANION_ORIGIN,
+      requireConnectionIdForMutations: true,
     };
 
-    // 3. POST /_gramps_proxy/api/token/ authenticates and passively syncs tokens to store
+    // 3. POST /_gramps_proxy/api/token/ captures real secrets in main process and returns
+    // ONLY redacted claims projection JWT + refresh sentinel to renderer!
     const tokenRes = await handleGrampsProxyRequest(
       new Request(`${INTERNAL_GRAMPS_COMPANION_ORIGIN}${GRAMPS_PROXY_PREFIX}/api/token/`, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
           origin: INTERNAL_GRAMPS_COMPANION_ORIGIN,
+          [GRAMPS_CONNECTION_ID_HEADER]: saved.connectionId,
         },
         body: JSON.stringify({
           username: server.username,
@@ -171,80 +210,216 @@ describe('Gramps Web API wire protocol through scoped main-process proxy', () =>
       access_token: string;
       refresh_token: string;
     };
-    expect(tokenPayload.access_token).toBe(server.accessToken);
-    expect(tokenPayload.refresh_token).toBe(server.refreshToken);
+    expect(tokenPayload.access_token).not.toBe(server.accessToken);
+    expect(tokenPayload.access_token.endsWith('.nimi-main-process-managed')).toBe(true);
+    expect(tokenPayload.refresh_token).toBe(RENDERER_REFRESH_TOKEN_SENTINEL);
+    expect(tokenPayload.refresh_token).not.toBe(server.refreshToken);
 
-    // Wait briefly for async passive token persistence
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    // Upstream jwtDecode() still reads permissions & tree claims cleanly from redacted token
+    const decodedClaims = jwtDecode<{
+      sub?: string;
+      tree?: string;
+      permissions?: string[];
+      nimi_managed?: boolean;
+    }>(tokenPayload.access_token);
+    expect(decodedClaims.sub).toBe(server.username);
+    expect(decodedClaims.tree).toBe('tree-main');
+    expect(decodedClaims.permissions).toContain('ViewPrivate');
+    expect(decodedClaims.nimi_managed).toBe(true);
+
+    // Real tokens are stored encrypted in main process, NEVER exposed in public profile or plaintext on disk
     expect(store.get()?.accessToken).toBe(server.accessToken);
+    expect(store.get()?.refreshToken).toBe(server.refreshToken);
     expect(store.getPublicProfile()?.authenticated).toBe(true);
     expect(JSON.stringify(store.getPublicProfile())).not.toContain(server.accessToken);
     expect(JSON.stringify(store.getPublicProfile())).not.toContain(server.refreshToken);
+    const diskRaw = await readFile(connectionPath, 'utf8');
+    expect(diskRaw).not.toContain(server.accessToken);
+    expect(diskRaw).not.toContain(server.refreshToken);
+    expect(diskRaw).toContain('accessTokenEncrypted');
+    expect(diskRaw).toContain('refreshTokenEncrypted');
 
-    const authHeaders = {
+    const boundHeaders = {
       accept: 'application/json',
-      authorization: `Bearer ${tokenPayload.access_token}`,
       origin: INTERNAL_GRAMPS_COMPANION_ORIGIN,
+      [GRAMPS_CONNECTION_ID_HEADER]: saved.connectionId,
     };
 
-    // 4. GET /api/metadata/ via active-server relative proxy path
-    const metadataRes = await handleGrampsProxyRequest(
-      new Request(`${INTERNAL_GRAMPS_COMPANION_ORIGIN}${GRAMPS_PROXY_PREFIX}/api/metadata/`, {
-        method: 'GET',
-        headers: authHeaders,
-      }),
-      proxyOptions,
-    );
-    expect(metadataRes.status).toBe(200);
-    const metadata = (await metadataRes.json()) as {
-      database: { name: string };
-      object_counts: { people: number };
-    };
-    expect(metadata.database.name).toBe('Henschel Family Archive');
-    expect(metadata.object_counts.people).toBe(3);
-
-    // 5. GET /api/people/, /api/families/, /api/events/, /api/places/, /api/search/
+    // 4. Search people inside connected Gramps Web service account (main process injects real Bearer JWT)
     const peopleRes = await handleGrampsProxyRequest(
       new Request(
         `${INTERNAL_GRAMPS_COMPANION_ORIGIN}${GRAMPS_PROXY_PREFIX}/api/people/?profile=self`,
-        { method: 'GET', headers: authHeaders },
+        { method: 'GET', headers: boundHeaders },
       ),
       proxyOptions,
     );
     expect(peopleRes.status).toBe(200);
-    expect(peopleRes.headers.get('x-total-count')).toBe('3');
     const people = (await peopleRes.json()) as Array<{ gramps_id: string }>;
-    expect(people.map((p) => p.gramps_id)).toEqual(['I0001', 'I0002', 'I0003']);
-
-    const eventsRes = await handleGrampsProxyRequest(
-      new Request(
-        `${INTERNAL_GRAMPS_COMPANION_ORIGIN}${GRAMPS_PROXY_PREFIX}/api/events/?profile=self`,
-        { method: 'GET', headers: authHeaders },
-      ),
-      proxyOptions,
-    );
-    expect(eventsRes.status).toBe(200);
-    const events = (await eventsRes.json()) as Array<{ gramps_id: string }>;
-    expect(events.map((e) => e.gramps_id)).toEqual(['E0001', 'E0002', 'E0003']);
+    expect(people.map((p) => p.gramps_id)).toEqual(['I0001', 'I0002', 'I0003', 'I0004']);
 
     const explicitBase = encodeGrampsProxyBaseUrl(server.origin, INTERNAL_GRAMPS_COMPANION_ORIGIN);
-    const searchRes = await handleGrampsProxyRequest(
-      new Request(`${explicitBase}/api/search/?query=Clara&profile=all`, {
+    const searchPeopleRes = await handleGrampsProxyRequest(
+      new Request(`${explicitBase}/api/search/?type=person&query=Clara&profile=all`, {
         method: 'GET',
-        headers: authHeaders,
+        headers: boundHeaders,
       }),
       proxyOptions,
     );
-    expect(searchRes.status).toBe(200);
-    const searchHits = (await searchRes.json()) as Array<{ object_type: string; handle: string }>;
+    expect(searchPeopleRes.status).toBe(200);
+    const searchHits = (await searchPeopleRes.json()) as Array<{
+      object_type: string;
+      handle: string;
+    }>;
     expect(searchHits.some((h) => h.object_type === 'person' && h.handle === 'p_h001')).toBe(true);
 
-    // Reload from disk into fresh instances to verify persistence
+    // 5. View kinship relationships via /api/relations/:h1/:h2, /paths, and /api/families/
+    const kinshipRes = await handleGrampsProxyRequest(
+      new Request(
+        `${INTERNAL_GRAMPS_COMPANION_ORIGIN}${GRAMPS_PROXY_PREFIX}/api/relations/p_h001/p_h003?locale=en`,
+        { method: 'GET', headers: boundHeaders },
+      ),
+      proxyOptions,
+    );
+    expect(kinshipRes.status).toBe(200);
+    const kinship = (await kinshipRes.json()) as {
+      relationship_string: string;
+      distance_common_orig: number;
+      distance_common_other: number;
+    };
+    expect(kinship.relationship_string).toBe('mother');
+    expect(kinship.distance_common_other).toBe(1);
+
+    const kinshipPathsRes = await handleGrampsProxyRequest(
+      new Request(
+        `${INTERNAL_GRAMPS_COMPANION_ORIGIN}${GRAMPS_PROXY_PREFIX}/api/relations/p_h002/p_h003/paths?max=5&locale=en`,
+        { method: 'GET', headers: boundHeaders },
+      ),
+      proxyOptions,
+    );
+    expect(kinshipPathsRes.status).toBe(200);
+    const kinshipPaths = (await kinshipPathsRes.json()) as {
+      relationship_string: string;
+      paths: Array<Array<{ handle: string; gramps_id: string }>>;
+    };
+    expect(kinshipPaths.relationship_string).toBe('father');
+    expect(kinshipPaths.paths[0]?.map((n) => n.gramps_id)).toEqual(['I0002', 'I0003']);
+
+    // 6. Verify source citations via /api/sources/, /api/citations/?extend=source_handle, and /api/search/
+    const sourcesRes = await handleGrampsProxyRequest(
+      new Request(
+        `${INTERNAL_GRAMPS_COMPANION_ORIGIN}${GRAMPS_PROXY_PREFIX}/api/sources/?locale=en`,
+        { method: 'GET', headers: boundHeaders },
+      ),
+      proxyOptions,
+    );
+    expect(sourcesRes.status).toBe(200);
+    const sources = (await sourcesRes.json()) as Array<{ gramps_id: string; title: string }>;
+    expect(sources.some((s) => s.gramps_id === 'S0001' && s.title.includes('Baptism Register'))).toBe(
+      true,
+    );
+
+    const citationsRes = await handleGrampsProxyRequest(
+      new Request(
+        `${INTERNAL_GRAMPS_COMPANION_ORIGIN}${GRAMPS_PROXY_PREFIX}/api/citations/?extend=source_handle&locale=en`,
+        { method: 'GET', headers: boundHeaders },
+      ),
+      proxyOptions,
+    );
+    expect(citationsRes.status).toBe(200);
+    const citations = (await citationsRes.json()) as Array<{
+      gramps_id: string;
+      page: string;
+      extended?: { source?: { gramps_id: string; title: string } };
+    }>;
+    const primaryCitation = citations.find((c) => c.gramps_id === 'C0001');
+    expect(primaryCitation?.page).toBe('fol. 42, entry 118');
+    expect(primaryCitation?.extended?.source?.gramps_id).toBe('S0001');
+
+    // 7. Reload encrypted connection into fresh instances and verify full secret round-trip
     const reloadedAllowlist = new GrampsServerOriginAllowlist(allowlistPath);
     await reloadedAllowlist.load();
-    const reloadedStore = new GrampsConnectionStore(connectionPath, reloadedAllowlist);
+    const reloadedStore = new GrampsConnectionStore(connectionPath, reloadedAllowlist, cipher);
     await reloadedStore.load();
     expect(reloadedStore.get()?.serverOrigin).toBe(server.origin);
     expect(reloadedStore.get()?.serverName).toBe('Henschel Family Archive');
+    expect(reloadedStore.get()?.accessToken).toBe(server.accessToken);
+    expect(reloadedStore.get()?.refreshToken).toBe(server.refreshToken);
+    expect(reloadedStore.getPublicProfile()?.authenticated).toBe(true);
+  });
+
+  it('enforces upstream Gramps Web service-account privacy & write permissions truthfully', async () => {
+    const server = await startGrampsWireTestServer({ requireAuthForMetadata: true });
+    cleanups.push(() => server.close());
+
+    const allowlist = new GrampsServerOriginAllowlist(null, [server.origin]);
+    const store = new GrampsConnectionStore(null, allowlist);
+    // Connect using the limited service account (no ViewPrivate, no AddObject)
+    const saved = await store.save({
+      serverUrl: server.origin,
+      serverName: 'Henschel Family Archive',
+      requiresAuth: true,
+      accessToken: server.limitedAccessToken,
+    });
+
+    const proxyOptions = {
+      allowlist,
+      getActiveConnectionId: () => store.getActiveConnectionId(),
+      getActiveServerBasePath: (origin: string) => store.getBasePathnameForOrigin(origin),
+      getActiveServerOrigin: () => store.getActiveServerOrigin(),
+      getActiveServerUrl: () => store.get()?.serverUrl ?? null,
+      getAuthHeadersForOrigin: (origin: string, connId?: string | null) =>
+        store.getAuthHeadersForOrigin(origin, connId),
+      rendererOrigin: INTERNAL_GRAMPS_COMPANION_ORIGIN,
+      requireConnectionIdForMutations: true,
+    };
+    const headers = {
+      accept: 'application/json',
+      origin: INTERNAL_GRAMPS_COMPANION_ORIGIN,
+      [GRAMPS_CONNECTION_ID_HEADER]: saved.connectionId,
+    };
+
+    // Private living person I0004 and private citation C0002 must NOT be returned
+    const peopleRes = await handleGrampsProxyRequest(
+      new Request(`${INTERNAL_GRAMPS_COMPANION_ORIGIN}${GRAMPS_PROXY_PREFIX}/api/people/`, {
+        method: 'GET',
+        headers,
+      }),
+      proxyOptions,
+    );
+    expect(peopleRes.status).toBe(200);
+    const people = (await peopleRes.json()) as Array<{ gramps_id: string }>;
+    expect(people.map((p) => p.gramps_id)).toEqual(['I0001', 'I0002', 'I0003']);
+
+    const citationsRes = await handleGrampsProxyRequest(
+      new Request(`${INTERNAL_GRAMPS_COMPANION_ORIGIN}${GRAMPS_PROXY_PREFIX}/api/citations/`, {
+        method: 'GET',
+        headers,
+      }),
+      proxyOptions,
+    );
+    expect(citationsRes.status).toBe(200);
+    const citations = (await citationsRes.json()) as Array<{ gramps_id: string }>;
+    expect(citations.map((c) => c.gramps_id)).toEqual(['C0001']);
+
+    // Kinship query involving private person p_h004 is rejected (404)
+    const privateKinshipRes = await handleGrampsProxyRequest(
+      new Request(
+        `${INTERNAL_GRAMPS_COMPANION_ORIGIN}${GRAMPS_PROXY_PREFIX}/api/relations/p_h001/p_h004`,
+        { method: 'GET', headers },
+      ),
+      proxyOptions,
+    );
+    expect(privateKinshipRes.status).toBe(404);
+
+    // Mutating request without AddObject permission fails truthfully with 403
+    const createRes = await handleGrampsProxyRequest(
+      new Request(`${INTERNAL_GRAMPS_COMPANION_ORIGIN}${GRAMPS_PROXY_PREFIX}/api/people/`, {
+        method: 'POST',
+        headers: { ...headers, 'content-type': 'application/json' },
+        body: JSON.stringify({ gramps_id: 'I9001' }),
+      }),
+      proxyOptions,
+    );
+    expect(createRes.status).toBe(403);
   });
 });

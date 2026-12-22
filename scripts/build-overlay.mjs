@@ -1,4 +1,4 @@
-import { copyFile, mkdir, readFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -13,12 +13,17 @@ const nimiOutDir = path.join(outDir, '_nimi');
 
 const manifestYaml = await readFile(path.join(appRoot, 'nimi.app.yaml'), 'utf8');
 const parsedManifest = parseAppManifestV2(manifestYaml);
-const isProduction = process.env.NODE_ENV === 'production';
+const isProduction =
+  process.env.NODE_ENV === 'production'
+  || process.env.NIMI_APP_PRODUCTION === 'true'
+  || process.env.NIMI_APP_PRODUCTION === '1'
+  || process.argv.includes('--production');
 const shellBootstrap = projectShellBootstrapFromManifest(parsedManifest, {
   carrier: 'native',
   ...(isProduction ? {} : { shellVersion: 'dev' }),
 });
 
+await rm(nimiOutDir, { recursive: true, force: true });
 await mkdir(nimiOutDir, { recursive: true });
 
 await build({
@@ -40,4 +45,6 @@ await copyFile(
   path.join(nimiOutDir, 'nimi-overlay.css'),
 );
 
-process.stdout.write(`[gramps-web] Built Nimi overlay bundle at ${nimiOutDir}\n`);
+process.stdout.write(
+  `[gramps-web] Built Nimi overlay bundle (${isProduction ? 'production' : 'development'}) at ${nimiOutDir}\n`,
+);

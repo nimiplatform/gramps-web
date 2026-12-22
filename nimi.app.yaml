@@ -2,7 +2,6 @@ schema_version: 2
 manifest_role: submitted-input
 profile: standalone
 app_id: io.github.nimiplatform.gramps-web
-public_slug: gramps-web
 carriers:
   - native
 surface_tone: auto
@@ -27,10 +26,10 @@ storage_policy:
   kind: app-owned-os-storage
   os_storage_disclosure:
     - path_pattern: Electron userData within the Nimi host profile (gramps-companion/connection.json)
-      purpose: Stores your configured Gramps Web API server URL, verified server metadata summary, and optional encrypted session tokens used by the scoped main-process proxy and cross-app genealogy integration
+      purpose: Stores your configured Gramps Web API server URL, non-sensitive server metadata summary, and Electron safeStorage-encrypted session tokens (0600 serialized atomic writes). Fails closed to session-only in-memory tokens with zero plaintext token persistence on disk or localStorage when OS safeStorage is unavailable, and purges any legacy plaintext secrets on load, save, or disconnect.
       expected_size_band: Under 64 KiB
     - path_pattern: Electron userData within the Nimi host profile (gramps-companion/proxy-allowlist.json)
-      purpose: Machine-local allowlist restricting the main-process Gramps Web proxy strictly to your configured HTTP/HTTPS Gramps Web API server origin
+      purpose: Machine-local allowlist (0600 serialized atomic writes) restricting the main-process Gramps Web proxy strictly to your active configured HTTP/HTTPS Gramps Web API server origin, cleared immediately on server switch or disconnect
       expected_size_band: Under 64 KiB
 local_development:
   electron:

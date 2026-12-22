@@ -2,13 +2,29 @@ import {
   DEFAULT_GRAMPS_PROXY_BASE,
   extractFocusPersonIdFromPath,
   fetchLiveGenealogyContext,
+  GRAMPS_CONNECTION_ID_HEADER,
   runHistorianCopilotStream,
   type HistorianMode,
   type LiveGenealogyContext,
 } from './historian-copilot.js';
-import { initNimiShellForGramps } from './shell-bootstrap.js';
+import { bindNimiShellLifecycle, initNimiShellForGramps } from './shell-bootstrap.js';
+
+const RENDERER_REFRESH_TOKEN_SENTINEL = 'nimi-main-process-refresh';
+const RENDERER_ID_TOKEN_SENTINEL = 'nimi-main-process-id-token';
+
+type GrampsReconnectReason =
+  | 'legacy-plaintext-purged'
+  | 'encryption-unavailable'
+  | 'session-only-reconnect';
+
+interface GrampsReconnectHint {
+  readonly serverUrl: string;
+  readonly serverName: string;
+  readonly reason: GrampsReconnectReason;
+}
 
 interface GrampsPublicConnection {
+  readonly connectionId: string;
   readonly serverUrl: string;
   readonly serverOrigin: string;
   readonly serverName: string;
@@ -18,6 +34,10 @@ interface GrampsPublicConnection {
   readonly locale: string | null;
   readonly requiresAuth: boolean;
   readonly authenticated: boolean;
+  readonly hasRefreshSession: boolean;
+  readonly hasIdSession: boolean;
+  readonly sessionClaimsToken: string | null;
+  readonly sessionOnly: boolean;
   readonly connectedAt: string;
   readonly proxyBaseUrl: string;
 }
@@ -36,20 +56,144 @@ interface GrampsVerifiedConnection {
 
 interface GrampsNimiHostApi {
   readonly getConnection: () => Promise<GrampsPublicConnection | null>;
+  readonly getReconnectHint: () => Promise<GrampsReconnectHint | null>;
   readonly testConnection: (serverUrl: string) => Promise<GrampsVerifiedConnection>;
   readonly connect: (serverUrl: string) => Promise<GrampsPublicConnection>;
   readonly disconnect: () => Promise<{ readonly ok: boolean }>;
-  readonly syncAuthSession: (tokens: {
-    readonly accessToken?: string | null;
-    readonly refreshToken?: string | null;
-  }) => Promise<{ readonly ok: boolean }>;
-  readonly clearAuthSession: () => Promise<{ readonly ok: boolean }>;
+  readonly clearAuthSession: (connectionId?: string) => Promise<{ readonly ok: boolean }>;
 }
 
 declare global {
+  // eslint-disable-next-line no-unused-vars
   interface Window {
     grampsNimiHost?: GrampsNimiHostApi;
     grampsjsConfig?: Record<string, unknown>;
+  }
+}
+
+let activeProxyConnectionId: string | null = null;
+let initialConnectionResolved = false;
+let initialConnectionPromise: Promise<GrampsPublicConnection | null> | null = null;
+let proxyInterceptorInstalled = false;
+
+function isSameOriginGrampsProxyUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl, window.location.origin);
+    return (
+      parsed.origin === window.location.origin
+      && (parsed.pathname === DEFAULT_GRAMPS_PROXY_BASE
+        || parsed.pathname.startsWith(`${DEFAULT_GRAMPS_PROXY_BASE}/`))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function getInitialConnection(): Promise<GrampsPublicConnection | null> {
+  if (!initialConnectionPromise) {
+    const host = window.grampsNimiHost;
+    if (!host) {
+      initialConnectionResolved = true;
+      initialConnectionPromise = Promise.resolve(null);
+    } else {
+      initialConnectionPromise = host
+        .getConnection()
+        .then((conn) => {
+          activeProxyConnectionId = conn?.connectionId ?? null;
+          initialConnectionResolved = true;
+          return conn;
+        })
+        .catch(() => {
+          activeProxyConnectionId = null;
+          initialConnectionResolved = true;
+          return null;
+        });
+    }
+  }
+  return initialConnectionPromise;
+}
+
+/**
+ * Automatically attaches `X-Gramps-Connection-Id` to all same-origin `/_gramps_proxy/*`
+ * `fetch()` and `XMLHttpRequest` calls made by upstream Gramps Web so main-process
+ * mutating-request connection guards stay seamlessly bound without modifying upstream code.
+ */
+function installGrampsProxyConnectionInterceptor(): void {
+  if (proxyInterceptorInstalled || typeof window === 'undefined') {
+    return;
+  }
+  proxyInterceptorInstalled = true;
+
+  if (typeof window.fetch === 'function') {
+    const nativeFetch = window.fetch.bind(window);
+    window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const rawUrl =
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (!isSameOriginGrampsProxyUrl(rawUrl)) {
+        return nativeFetch(input, init);
+      }
+
+      if (!initialConnectionResolved) {
+        await getInitialConnection();
+      }
+      const connId = activeProxyConnectionId;
+      if (!connId) {
+        return nativeFetch(input, init);
+      }
+
+      const mergedHeaders = new Headers(input instanceof Request ? input.headers : undefined);
+      if (init?.headers) {
+        const extra = new Headers(init.headers);
+        extra.forEach((value, key) => {
+          mergedHeaders.set(key, value);
+        });
+      }
+      if (!mergedHeaders.has(GRAMPS_CONNECTION_ID_HEADER)) {
+        mergedHeaders.set(GRAMPS_CONNECTION_ID_HEADER, connId);
+      }
+
+      if (input instanceof Request) {
+        const nextReq = new Request(input, { ...init, headers: mergedHeaders });
+        return nativeFetch(nextReq);
+      }
+      return nativeFetch(input, { ...init, headers: mergedHeaders });
+    };
+  }
+
+  if (typeof XMLHttpRequest !== 'undefined') {
+    const proxyXhrTargets = new WeakMap<XMLHttpRequest, boolean>();
+    const originalOpen = XMLHttpRequest.prototype.open;
+    const originalSend = XMLHttpRequest.prototype.send;
+
+    XMLHttpRequest.prototype.open = function openWithGrampsBinding(
+      this: XMLHttpRequest,
+      method: string,
+      url: string | URL,
+      async?: boolean,
+      username?: string | null,
+      password?: string | null,
+    ): void {
+      proxyXhrTargets.set(this, isSameOriginGrampsProxyUrl(String(url)));
+      if (arguments.length <= 2) {
+        originalOpen.call(this, method, url, true);
+      } else {
+        originalOpen.call(this, method, url, async ?? true, username, password);
+      }
+    };
+
+    XMLHttpRequest.prototype.send = function sendWithGrampsBinding(
+      this: XMLHttpRequest,
+      body?: Document | XMLHttpRequestBodyInit | null,
+    ): void {
+      if (proxyXhrTargets.get(this) && activeProxyConnectionId) {
+        try {
+          this.setRequestHeader(GRAMPS_CONNECTION_ID_HEADER, activeProxyConnectionId);
+        } catch {
+          // Ignore if XHR state rejects header mutation.
+        }
+      }
+      originalSend.call(this, body);
+    };
   }
 }
 
@@ -64,24 +208,6 @@ function createEl<K extends keyof HTMLElementTagNameMap>(
   return el;
 }
 
-function readRendererAccessToken(): string | null {
-  try {
-    const raw = window.localStorage.getItem('access_token');
-    return raw && raw.trim() && raw.trim() !== '1' ? raw.trim() : null;
-  } catch {
-    return null;
-  }
-}
-
-function readRendererRefreshToken(): string | null {
-  try {
-    const raw = window.localStorage.getItem('refresh_token');
-    return raw && raw.trim() ? raw.trim() : null;
-  } catch {
-    return null;
-  }
-}
-
 function clearUpstreamAuthStorage(): void {
   try {
     window.localStorage.removeItem('access_token');
@@ -93,14 +219,50 @@ function clearUpstreamAuthStorage(): void {
   }
 }
 
-function syncRendererTokensToMainProcess(): void {
-  const host = window.grampsNimiHost;
-  if (!host) return;
-  const accessToken = readRendererAccessToken();
-  const refreshToken = readRendererRefreshToken();
-  if (accessToken || refreshToken) {
-    void host.syncAuthSession({ accessToken, refreshToken }).catch(() => undefined);
+/**
+ * Hydrates ONLY unsigned non-secret claim projections and sentinels from the main process
+ * into upstream `localStorage`, and purges any stale or legacy plaintext secrets.
+ */
+function syncUpstreamClaimsStorageFromMain(conn: GrampsPublicConnection | null): void {
+  try {
+    if (!conn || !conn.authenticated || !conn.sessionClaimsToken) {
+      clearUpstreamAuthStorage();
+      return;
+    }
+
+    const previousAccess = window.localStorage.getItem('access_token');
+    window.localStorage.setItem('access_token', conn.sessionClaimsToken);
+    if (conn.hasRefreshSession) {
+      window.localStorage.setItem('refresh_token', RENDERER_REFRESH_TOKEN_SENTINEL);
+    } else {
+      window.localStorage.removeItem('refresh_token');
+    }
+    if (conn.hasIdSession) {
+      window.localStorage.setItem('id_token', RENDERER_ID_TOKEN_SENTINEL);
+    } else {
+      window.localStorage.removeItem('id_token');
+    }
+
+    if (previousAccess !== conn.sessionClaimsToken) {
+      window.dispatchEvent(new CustomEvent('token:refreshed', { bubbles: true, composed: true }));
+    }
+  } catch {
+    // Ignore storage access errors.
   }
+}
+
+function formatReconnectHintMessage(hint: GrampsReconnectHint | null): string | null {
+  if (!hint) return null;
+  if (hint.reason === 'legacy-plaintext-purged') {
+    return `Legacy unencrypted tokens for "${hint.serverName}" were purged from local storage. Sign in again through Gramps Web.`;
+  }
+  if (hint.reason === 'encryption-unavailable') {
+    return `OS secure storage is currently unavailable to decrypt saved tokens for "${hint.serverName}". Sign in again through Gramps Web (tokens stay session-only in memory).`;
+  }
+  if (hint.reason === 'session-only-reconnect') {
+    return `Previous session for "${hint.serverName}" was kept in memory only. Sign in again through Gramps Web to reconnect.`;
+  }
+  return null;
 }
 
 function mountGrampsCompanionOverlay(): void {
@@ -163,7 +325,7 @@ function mountGrampsCompanionOverlay(): void {
   const setupHelp = createEl(
     'p',
     'gramps-nimi-hint',
-    'Requests are proxied strictly to your configured origin through /_gramps_proxy. After connecting, sign in with your Gramps Web account directly inside the Gramps Web interface.',
+    'Requests are proxied strictly to your configured origin through /_gramps_proxy. Session tokens stay inside the Electron main process (OS safeStorage encrypted, or session-only in memory when unavailable).',
   );
 
   setupBody.append(urlLabel, urlInput, setupActions, setupStatus, setupHelp);
@@ -229,7 +391,7 @@ function mountGrampsCompanionOverlay(): void {
   const searchRow = createEl('div', 'gramps-nimi-search-row');
   const searchInput = createEl('input', 'gramps-nimi-text-input');
   searchInput.type = 'search';
-  searchInput.placeholder = 'Optional live /api/search/ filter (surname, place, event)...';
+  searchInput.placeholder = 'Optional live /api/search/ filter (surname, place, event, source)...';
   searchInput.setAttribute('aria-label', 'Optional Gramps Web search filter');
   const refreshContextBtn = createEl('button', 'gramps-nimi-btn gramps-nimi-btn-secondary', 'Refresh Archive');
   refreshContextBtn.type = 'button';
@@ -276,7 +438,7 @@ function mountGrampsCompanionOverlay(): void {
 
   let mode: HistorianMode = 'biography';
   let currentConnection: GrampsPublicConnection | null = null;
-  let latestContext: LiveGenealogyContext | null = null;
+  let currentReconnectHint: GrampsReconnectHint | null = null;
   let activeAbort: AbortController | null = null;
 
   const setSetupStatus = (message: string | null, kind: 'info' | 'ok' | 'error' = 'info') => {
@@ -310,8 +472,20 @@ function mountGrampsCompanionOverlay(): void {
       : 'gramps-nimi-notice';
   };
 
+  const clearNimiScopedHistorianState = () => {
+    activeAbort?.abort();
+    activeAbort = null;
+    runBtn.disabled = false;
+    cancelBtn.hidden = true;
+    copyBtn.hidden = true;
+    outputBox.hidden = true;
+    outputBox.textContent = '';
+    setNotice(null);
+  };
+
   const updateConnectionChrome = (conn: GrampsPublicConnection | null) => {
     currentConnection = conn;
+    activeProxyConnectionId = conn?.connectionId ?? null;
     if (!conn) {
       fab.textContent = 'Connect Gramps Server';
       fab.title = 'Connect your self-hosted Gramps Web API server';
@@ -322,7 +496,8 @@ function mountGrampsCompanionOverlay(): void {
       fab.textContent = 'Genealogy Historian';
       fab.title = 'Genealogy Historian Copilot (Alt+G)';
       const versionTag = conn.webApiVersion ? ` · API ${conn.webApiVersion}` : '';
-      serverBadge.textContent = `${conn.serverName} (${conn.serverOrigin}${versionTag})`;
+      const sessionTag = conn.sessionOnly ? ' · session-only' : '';
+      serverBadge.textContent = `${conn.serverName} (${conn.serverOrigin}${versionTag}${sessionTag})`;
       switchServerBtn.textContent = 'Switch Server';
       disconnectBtn.hidden = false;
     }
@@ -331,7 +506,7 @@ function mountGrampsCompanionOverlay(): void {
   const openSetupModal = () => {
     drawerBackdrop.hidden = true;
     setupBackdrop.hidden = false;
-    setSetupStatus(null);
+    setSetupStatus(formatReconnectHintMessage(currentReconnectHint), 'info');
     if (currentConnection?.serverUrl && !urlInput.value.trim()) {
       urlInput.value = currentConnection.serverUrl;
     }
@@ -349,11 +524,11 @@ function mountGrampsCompanionOverlay(): void {
         ? [
             {
               label: 'Selected person bio',
-              prompt: 'Draft a concise biographical narrative for the focused person citing only recorded Gramps IDs and dates.',
+              prompt: 'Draft a concise biographical narrative for the focused person citing only recorded Gramps IDs, dates, and source citations.',
             },
             {
               label: 'Family lineage overview',
-              prompt: 'Summarize the recorded family branches, vital dates, and places in this archive without adding unrecorded relatives.',
+              prompt: 'Summarize the recorded family branches, kinship links, vital dates, and places in this archive without adding unrecorded relatives.',
             },
           ]
         : mode === 'timeline'
@@ -373,8 +548,8 @@ function mountGrampsCompanionOverlay(): void {
                 prompt: 'List people missing birth or death dates/places and prioritize which archival records to verify first.',
               },
               {
-                label: 'Next research checklist',
-                prompt: 'Identify concrete research gaps across loaded families and events, and suggest primary-source checks.',
+                label: 'Citation & source audit',
+                prompt: 'Identify concrete research gaps across loaded families, events, and source citations, and suggest primary-source checks.',
               },
             ];
 
@@ -418,7 +593,6 @@ function mountGrampsCompanionOverlay(): void {
   const loadArchiveContext = async (): Promise<LiveGenealogyContext | null> => {
     if (!currentConnection) {
       summaryBox.textContent = 'No Gramps Web server configured. Click "Connect Server" to enter your server URL.';
-      latestContext = null;
       return null;
     }
 
@@ -427,26 +601,28 @@ function mountGrampsCompanionOverlay(): void {
       const focusGrampsId = extractFocusPersonIdFromPath(window.location.pathname);
       const ctx = await fetchLiveGenealogyContext({
         proxyBaseUrl: currentConnection.proxyBaseUrl || DEFAULT_GRAMPS_PROXY_BASE,
-        accessToken: readRendererAccessToken(),
+        connectionId: currentConnection.connectionId,
         searchQuery: searchInput.value,
         focusGrampsId,
         fallbackServerName: currentConnection.serverName,
       });
-      latestContext = ctx;
       if (!ctx.authenticated) {
+        const hintMessage = formatReconnectHintMessage(currentReconnectHint);
         summaryBox.textContent =
-          'Connected to Gramps Web server, but you are not signed in yet. Sign in through the Gramps Web login screen to load live people and events.';
+          hintMessage
+          || 'Connected to Gramps Web server, but you are not signed in yet. Sign in through the Gramps Web login screen to load live people and events.';
         return ctx;
       }
       const focusTag = ctx.focusPerson
         ? ` · Focus: ${ctx.focusPerson.fullName} (${ctx.focusPerson.grampsId})`
         : '';
+      const citationTag =
+        ctx.citations && ctx.citations.length > 0 ? `, ${ctx.citations.length} citations` : '';
       const searchTag = ctx.searchQuery ? ` · Search hits: ${ctx.searchHits.length}` : '';
       summaryBox.textContent =
-        `${ctx.serverName} · Loaded ${ctx.people.length} people, ${ctx.events.length} events, ${ctx.families.length} families${focusTag}${searchTag}`;
+        `${ctx.serverName} · Loaded ${ctx.people.length} people, ${ctx.events.length} events, ${ctx.families.length} families${citationTag}${focusTag}${searchTag}`;
       return ctx;
     } catch (error) {
-      latestContext = null;
       summaryBox.textContent =
         error instanceof Error ? error.message : 'Unable to reach connected Gramps Web API.';
       return null;
@@ -502,11 +678,10 @@ function mountGrampsCompanionOverlay(): void {
     connectBtn.disabled = true;
     setSetupStatus('Verifying server and updating proxy allowlist...', 'info');
     try {
-      const previousOrigin = currentConnection?.serverOrigin;
       const connected = await host.connect(rawUrl);
-      if (previousOrigin && previousOrigin !== connected.serverOrigin) {
-        clearUpstreamAuthStorage();
-      }
+      currentReconnectHint = null;
+      clearUpstreamAuthStorage();
+      syncUpstreamClaimsStorageFromMain(connected);
       updateConnectionChrome(connected);
       closeSetupModal();
       window.location.assign('/');
@@ -528,8 +703,8 @@ function mountGrampsCompanionOverlay(): void {
     disconnectBtn.disabled = true;
     try {
       await host.disconnect();
+      currentReconnectHint = null;
       clearUpstreamAuthStorage();
-      latestContext = null;
       updateConnectionChrome(null);
       drawerBackdrop.hidden = true;
       window.location.assign('/');
@@ -541,13 +716,13 @@ function mountGrampsCompanionOverlay(): void {
   });
 
   refreshContextBtn.addEventListener('click', () => {
-    void loadArchiveContext();
+    loadArchiveContext().catch(() => undefined);
   });
 
   copyBtn.addEventListener('click', () => {
     const text = outputBox.textContent?.trim();
     if (!text) return;
-    void navigator.clipboard?.writeText(text).then(
+    navigator.clipboard?.writeText(text).then(
       () => setNotice('Copied draft to clipboard (read-only; Gramps Web tree was not modified).'),
       () => setNotice('Could not access clipboard.', true),
     );
@@ -624,9 +799,9 @@ function mountGrampsCompanionOverlay(): void {
     }
     setupBackdrop.hidden = true;
     drawerBackdrop.hidden = false;
-    setNotice(null);
+    setNotice(formatReconnectHintMessage(currentReconnectHint));
     applyMode(mode);
-    void loadArchiveContext();
+    loadArchiveContext().catch(() => undefined);
     promptInput.focus();
   };
 
@@ -666,45 +841,64 @@ function mountGrampsCompanionOverlay(): void {
     }
   });
 
-  // Passively keep main-process integration auth tokens aligned with upstream Gramps Web login/logout.
+  // Bind Nimi App Shell lifecycle events so revocation/sign-out/account-switch clears
+  // Nimi-scoped Historian output while transient disconnects retain user drafts.
+  const shell = initNimiShellForGramps();
+  if (shell) {
+    bindNimiShellLifecycle(shell, {
+      onAbortActiveWork: () => {
+        activeAbort?.abort();
+        activeAbort = null;
+      },
+      onClearPrivateState: () => {
+        clearNimiScopedHistorianState();
+      },
+    });
+  }
+
+  // Clear main-process session tokens strictly for the active connection on upstream logout.
   window.addEventListener('user:loggedout', () => {
-    void host?.clearAuthSession().catch(() => undefined);
-  });
-  window.addEventListener('token:refreshed', () => {
-    syncRendererTokensToMainProcess();
+    host?.clearAuthSession(currentConnection?.connectionId).catch(() => undefined);
   });
 
   applyMode('biography');
 
-  void (async () => {
-    if (!host) {
-      return;
-    }
-    try {
-      const conn = await host.getConnection();
+  getInitialConnection()
+    .then(async (conn) => {
+      currentReconnectHint = host ? await host.getReconnectHint().catch(() => null) : null;
       updateConnectionChrome(conn);
+      syncUpstreamClaimsStorageFromMain(conn);
       if (!conn) {
         openSetupModal();
-      } else {
-        syncRendererTokensToMainProcess();
       }
-    } catch {
+    })
+    .catch(() => {
       updateConnectionChrome(null);
+      clearUpstreamAuthStorage();
       openSetupModal();
-    }
-  })();
+    });
 }
 
 function boot(): void {
   if (typeof window === 'undefined' || typeof document === 'undefined' || window.self !== window.top) {
     return;
   }
+  installGrampsProxyConnectionInterceptor();
   initNimiShellForGramps();
   mountGrampsCompanionOverlay();
 }
 
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', boot, { once: true });
-} else {
-  boot();
+// Install the `/_gramps_proxy` connection-id header interceptor as early as possible
+// before upstream Gramps Web issues mutating API calls.
+if (typeof window !== 'undefined' && window.self === window.top) {
+  installGrampsProxyConnectionInterceptor();
+  getInitialConnection().catch(() => undefined);
+}
+
+if (typeof document !== 'undefined') {
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot, { once: true });
+  } else {
+    boot();
+  }
 }

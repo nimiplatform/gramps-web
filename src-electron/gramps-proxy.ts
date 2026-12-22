@@ -1,8 +1,12 @@
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 export const GRAMPS_PROXY_PREFIX = '/_gramps_proxy';
 export const INTERNAL_GRAMPS_COMPANION_ORIGIN = 'https://gramps-web.invalid';
+export const GRAMPS_CONNECTION_ID_HEADER = 'x-gramps-connection-id';
+export const RENDERER_REFRESH_TOKEN_SENTINEL = 'nimi-main-process-refresh';
+export const RENDERER_ID_TOKEN_SENTINEL = 'nimi-main-process-id-token';
 
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -12,6 +16,70 @@ function hasControlChars(value: string): boolean {
     }
   }
   return false;
+}
+
+const fileWriteQueues = new Map<string, Promise<void>>();
+let atomicWriteNonceCounter = 0;
+
+function canonicalFileQueueKey(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+class AsyncFifoMutex {
+  private tail: Promise<void> = Promise.resolve();
+
+  run<T>(operation: () => Promise<T>): Promise<T> {
+    const next = this.tail.then(operation, operation);
+    this.tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+}
+
+function serializeFileOperation<T>(filePath: string, operation: () => Promise<T>): Promise<T> {
+  const key = canonicalFileQueueKey(filePath);
+  const previous = fileWriteQueues.get(key) ?? Promise.resolve();
+  const run = previous.then(operation, operation);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  fileWriteQueues.set(key, tail);
+  tail.finally(() => {
+    if (fileWriteQueues.get(key) === tail) {
+      fileWriteQueues.delete(key);
+    }
+  });
+  return run;
+}
+
+async function serializedReadFile(filePath: string): Promise<string> {
+  return serializeFileOperation(filePath, () => readFile(filePath, 'utf8'));
+}
+
+async function atomicWriteFile0600(filePath: string, content: string): Promise<void> {
+  return serializeFileOperation(filePath, async () => {
+    const dir = path.dirname(filePath);
+    await mkdir(dir, { mode: 0o700, recursive: true });
+    atomicWriteNonceCounter = (atomicWriteNonceCounter + 1) % 1_000_000_000;
+    const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${atomicWriteNonceCounter}-${randomUUID()}`;
+    try {
+      await writeFile(tempPath, content, { encoding: 'utf8', mode: 0o600 });
+      await rename(tempPath, filePath);
+    } catch (error) {
+      await rm(tempPath, { force: true }).catch(() => undefined);
+      throw error;
+    }
+  });
+}
+
+async function serializedRemoveFile(filePath: string): Promise<void> {
+  return serializeFileOperation(filePath, async () => {
+    await rm(filePath, { force: true });
+  });
 }
 
 const BLOCKED_METADATA_HOSTS = new Set([
@@ -33,18 +101,42 @@ const BLOCKED_METADATA_HOSTS = new Set([
 ]);
 
 const ALLOWED_METHODS = new Set(['DELETE', 'GET', 'HEAD', 'PATCH', 'POST', 'PUT']);
+const MUTATING_METHODS = new Set(['DELETE', 'PATCH', 'POST', 'PUT']);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MAX_REDIRECT_HOPS = 3;
 
 export const CREDENTIAL_REQUEST_HEADERS = [
   'authorization',
   'cookie',
+  'proxy-authorization',
+  'x-api-key',
+  'x-auth-token',
+  'x-gramps-token',
 ] as const;
 
-const FORWARDED_REQUEST_HEADERS = [
+export const CREDENTIAL_QUERY_KEYS = new Set([
+  'access_token',
+  'api_key',
+  'apikey',
+  'auth',
+  'authorization',
+  'id_token',
+  'jwt',
+  'key',
+  'password',
+  'pw',
+  'refresh_token',
+  'secret',
+  'session',
+  'session_token',
+  'token',
+  'x-api-key',
+  'x_api_key',
+]);
+
+const NON_CREDENTIAL_FORWARDED_HEADERS = [
   'accept',
   'accept-language',
-  ...CREDENTIAL_REQUEST_HEADERS,
   'cache-control',
   'content-type',
   'if-modified-since',
@@ -71,6 +163,29 @@ const STRIPPED_RESPONSE_HEADERS = new Set([
   'x-frame-options',
 ]);
 
+const SAFE_RENDERER_JWT_CLAIM_KEYS = [
+  'sub',
+  'tree',
+  'permissions',
+  'exp',
+  'iat',
+  'nbf',
+  'fresh',
+  'oidc_provider',
+  'role',
+] as const;
+
+export type GrampsReconnectReason =
+  | 'legacy-plaintext-purged'
+  | 'encryption-unavailable'
+  | 'session-only-reconnect';
+
+export interface GrampsReconnectHint {
+  readonly serverUrl: string;
+  readonly serverName: string;
+  readonly reason: GrampsReconnectReason;
+}
+
 export interface GrampsSecretCipher {
   readonly isAvailable: () => boolean;
   readonly encrypt: (plaintext: string) => string;
@@ -78,6 +193,7 @@ export interface GrampsSecretCipher {
 }
 
 export interface GrampsConnectionProfile {
+  readonly connectionId: string;
   readonly serverUrl: string;
   readonly serverOrigin: string;
   readonly serverName: string;
@@ -88,10 +204,13 @@ export interface GrampsConnectionProfile {
   readonly requiresAuth: boolean;
   readonly accessToken: string | null;
   readonly refreshToken: string | null;
+  readonly idToken: string | null;
   readonly connectedAt: string;
+  readonly sessionOnly: boolean;
 }
 
 export interface PublicGrampsConnectionProfile {
+  readonly connectionId: string;
   readonly serverUrl: string;
   readonly serverOrigin: string;
   readonly serverName: string;
@@ -101,6 +220,10 @@ export interface PublicGrampsConnectionProfile {
   readonly locale: string | null;
   readonly requiresAuth: boolean;
   readonly authenticated: boolean;
+  readonly hasRefreshSession: boolean;
+  readonly hasIdSession: boolean;
+  readonly sessionClaimsToken: string | null;
+  readonly sessionOnly: boolean;
   readonly connectedAt: string;
 }
 
@@ -116,16 +239,42 @@ export interface VerifiedGrampsServerConnection {
   readonly metadataStatus: number;
 }
 
+export interface GrampsOriginAllowlistLike {
+  isAllowed(origin: string): boolean;
+}
+
 export interface GrampsProxyHandlerOptions {
-  readonly allowlist: GrampsServerOriginAllowlist;
+  readonly allowlist: GrampsOriginAllowlistLike;
   readonly fetchImpl?: typeof fetch;
+  readonly getActiveConnectionId?: () => string | null;
+  readonly getActiveServerBasePath?: (origin: string) => string | null;
+  readonly getActiveServerOrigin?: () => string | null;
   readonly getActiveServerUrl?: () => string | null | undefined;
-  readonly getAuthHeadersForOrigin?: (origin: string) => Record<string, string> | null;
+  readonly getAuthHeadersForOrigin?: (
+    origin: string,
+    connectionId?: string | null,
+  ) => Record<string, string> | null;
+  readonly getIdTokenForOrigin?: (
+    origin: string,
+    connectionId?: string | null,
+  ) => string | null;
+  readonly getRefreshAuthHeadersForOrigin?: (
+    origin: string,
+    connectionId?: string | null,
+  ) => Record<string, string> | null;
   readonly onTokenResponse?: (
     targetOrigin: string,
-    tokens: { readonly accessToken: string; readonly refreshToken?: string | null },
-  ) => void;
+    connectionId: string | null,
+    tokens: {
+      readonly accessToken?: string | null;
+      readonly refreshToken?: string | null;
+      readonly idToken?: string | null;
+    },
+  ) => void | boolean | Promise<void | boolean>;
+  readonly redactTokenResponses?: boolean;
   readonly rendererOrigin: string;
+  readonly requireConnectionId?: boolean;
+  readonly requireConnectionIdForMutations?: boolean;
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
 }
@@ -133,6 +282,8 @@ export interface GrampsProxyHandlerOptions {
 export interface ParsedGrampsProxyTarget {
   readonly targetOrigin: string;
   readonly targetUrl: URL;
+  readonly canonicalPathSegments: readonly string[];
+  readonly canonicalPathname: string;
 }
 
 export class GrampsProxyValidationError extends Error {
@@ -160,6 +311,165 @@ export function validateGrampsToken(rawToken: unknown): string | null {
     throw new GrampsProxyValidationError('Gramps session token contains invalid characters.');
   }
   return trimmed;
+}
+
+export function parseCanonicalPathSegments(rawPathname: string): readonly string[] {
+  if (typeof rawPathname !== 'string' || hasControlChars(rawPathname)) {
+    throw new GrampsProxyValidationError('Proxy target path contains control characters.', 400);
+  }
+  if (rawPathname.includes('\\')) {
+    throw new GrampsProxyValidationError('Proxy target path contains forbidden characters.', 400);
+  }
+
+  const trimmedStart = rawPathname.startsWith('/') ? rawPathname.slice(1) : rawPathname;
+  if (trimmedStart === '') {
+    return [];
+  }
+
+  const rawSegments = trimmedStart.split('/');
+  const canonical: string[] = [];
+
+  for (let i = 0; i < rawSegments.length; i += 1) {
+    const rawSegment = rawSegments[i] ?? '';
+    if (rawSegment === '') {
+      if (i === rawSegments.length - 1) {
+        continue;
+      }
+      throw new GrampsProxyValidationError('Proxy target path contains empty segments.', 400);
+    }
+
+    if (/%2f|%5c/iu.test(rawSegment)) {
+      throw new GrampsProxyValidationError(
+        'Proxy target path segment contains encoded path separators.',
+        400,
+      );
+    }
+
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawSegment);
+    } catch {
+      throw new GrampsProxyValidationError(
+        'Proxy target path segment has invalid percent-encoding.',
+        400,
+      );
+    }
+
+    if (decoded.includes('\0') || hasControlChars(decoded)) {
+      throw new GrampsProxyValidationError(
+        'Proxy target path segment contains control characters.',
+        400,
+      );
+    }
+
+    if (decoded.includes('/') || decoded.includes('\\')) {
+      throw new GrampsProxyValidationError(
+        'Proxy target path segment contains forbidden path separators.',
+        400,
+      );
+    }
+
+    if (decoded === '.' || decoded === '..') {
+      throw new GrampsProxyValidationError(
+        'Proxy target path must not contain dot traversal segments.',
+        400,
+      );
+    }
+
+    canonical.push(decoded);
+  }
+
+  return canonical;
+}
+
+function buildCanonicalPathname(
+  segments: readonly string[],
+  preserveTrailingSlash = false,
+): string {
+  if (segments.length === 0) {
+    return '/';
+  }
+  const encoded = `/${segments.map((segment) => encodeURIComponent(segment)).join('/')}`;
+  return preserveTrailingSlash ? `${encoded}/` : encoded;
+}
+
+function isPathnameWithinBase(pathname: string, configuredBasePathname: string): boolean {
+  const segments = parseCanonicalPathSegments(pathname);
+  const baseSegments = parseCanonicalPathSegments(configuredBasePathname);
+  return (
+    segments.length >= baseSegments.length
+    && baseSegments.every((seg, idx) => segments[idx] === seg)
+  );
+}
+
+export function stripQueryCredentials(
+  url: URL,
+  options: { readonly preserveKeys?: ReadonlySet<string> } = {},
+): void {
+  const keysToDelete: string[] = [];
+  for (const key of url.searchParams.keys()) {
+    const lower = key.toLowerCase();
+    if (CREDENTIAL_QUERY_KEYS.has(lower) && !options.preserveKeys?.has(lower)) {
+      keysToDelete.push(key);
+    }
+  }
+  for (const key of keysToDelete) {
+    url.searchParams.delete(key);
+  }
+}
+
+function stripCrossOriginQueryCredentials(sourceUrl: URL, targetUrl: URL): void {
+  const sourceCredentialValues = new Set<string>();
+  for (const [key, value] of sourceUrl.searchParams.entries()) {
+    if (CREDENTIAL_QUERY_KEYS.has(key.toLowerCase()) && value.trim()) {
+      sourceCredentialValues.add(value);
+    }
+  }
+
+  const keysToDelete: string[] = [];
+  for (const [key, value] of targetUrl.searchParams.entries()) {
+    const lower = key.toLowerCase();
+    if (CREDENTIAL_QUERY_KEYS.has(lower) || sourceCredentialValues.has(value)) {
+      keysToDelete.push(key);
+    }
+  }
+  for (const key of keysToDelete) {
+    targetUrl.searchParams.delete(key);
+  }
+}
+
+/**
+ * Projects ONLY non-secret UI claims (`sub`, `tree`, `permissions`, `exp`, `fresh`,
+ * `oidc_provider`, etc.) from a Gramps Web JWT into an unsigned placeholder JWT so
+ * upstream `jwtDecode()` renders permissions and tree context without ever exposing
+ * real JWT signatures or refresh tokens to the renderer or localStorage.
+ */
+export function createRendererClaimsProjectionJwt(rawAccessToken: string | null): string | null {
+  if (!rawAccessToken) {
+    return null;
+  }
+  const parts = rawAccessToken.split('.');
+  const safeClaims: Record<string, unknown> = {
+    nimi_managed: true,
+  };
+  if (parts.length >= 2 && parts[1]) {
+    try {
+      const decoded = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as unknown;
+      if (decoded && typeof decoded === 'object' && !Array.isArray(decoded)) {
+        const rec = decoded as Record<string, unknown>;
+        for (const key of SAFE_RENDERER_JWT_CLAIM_KEYS) {
+          if (rec[key] !== undefined) {
+            safeClaims[key] = rec[key];
+          }
+        }
+      }
+    } catch {
+      // Opaque non-JWT access token; keep non-secret marker claim only.
+    }
+  }
+  const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
+  const body = Buffer.from(JSON.stringify(safeClaims)).toString('base64url');
+  return `${header}.${body}.nimi-main-process-managed`;
 }
 
 export function validateGrampsServerOrigin(rawUrl: string): string {
@@ -216,8 +526,13 @@ export function normalizeGrampsServerUrl(rawUrl: string): string {
       'Gramps Web server URL must not contain query parameters or hash fragments.',
     );
   }
-  const cleanSubpath = parsed.pathname.replace(/\/+$/u, '').replace(/\/api$/iu, '');
-  const subpath = cleanSubpath === '/' ? '' : cleanSubpath;
+  const canonicalSegments = parseCanonicalPathSegments(parsed.pathname);
+  const trimmedSegments =
+    canonicalSegments.length > 0
+    && canonicalSegments[canonicalSegments.length - 1]?.toLowerCase() === 'api'
+      ? canonicalSegments.slice(0, -1)
+      : canonicalSegments;
+  const subpath = trimmedSegments.length > 0 ? buildCanonicalPathname(trimmedSegments, false) : '';
   return `${origin}${subpath}`;
 }
 
@@ -225,6 +540,7 @@ export function toPublicGrampsConnectionProfile(
   profile: GrampsConnectionProfile,
 ): PublicGrampsConnectionProfile {
   return {
+    connectionId: profile.connectionId,
     serverUrl: profile.serverUrl,
     serverOrigin: profile.serverOrigin,
     serverName: profile.serverName,
@@ -234,6 +550,10 @@ export function toPublicGrampsConnectionProfile(
     locale: profile.locale,
     requiresAuth: profile.requiresAuth,
     authenticated: Boolean(profile.accessToken),
+    hasRefreshSession: Boolean(profile.refreshToken),
+    hasIdSession: Boolean(profile.idToken),
+    sessionClaimsToken: createRendererClaimsProjectionJwt(profile.accessToken),
+    sessionOnly: profile.sessionOnly,
     connectedAt: profile.connectedAt,
   };
 }
@@ -241,6 +561,7 @@ export function toPublicGrampsConnectionProfile(
 export class GrampsServerOriginAllowlist {
   private readonly origins = new Set<string>();
   private readonly storageFilePath: null | string;
+  private readonly mutex = new AsyncFifoMutex();
 
   constructor(storageFilePath: null | string = null, initialUrls: readonly string[] = []) {
     this.storageFilePath = storageFilePath;
@@ -254,17 +575,21 @@ export class GrampsServerOriginAllowlist {
   }
 
   async allowOrigin(rawUrl: string): Promise<string> {
-    const canonical = validateGrampsServerOrigin(rawUrl);
-    if (!this.origins.has(canonical)) {
-      this.origins.add(canonical);
-      await this.persist();
-    }
-    return canonical;
+    return this.mutex.run(async () => {
+      const canonical = validateGrampsServerOrigin(rawUrl);
+      if (!this.origins.has(canonical)) {
+        this.origins.add(canonical);
+        await this.persist();
+      }
+      return canonical;
+    });
   }
 
   async clear(): Promise<void> {
-    this.origins.clear();
-    await this.persist();
+    return this.mutex.run(async () => {
+      this.origins.clear();
+      await this.persist([]);
+    });
   }
 
   isAllowed(origin: string): boolean {
@@ -281,57 +606,63 @@ export class GrampsServerOriginAllowlist {
   }
 
   async load(): Promise<void> {
-    if (!this.storageFilePath) {
-      return;
-    }
-    try {
-      const raw = await readFile(this.storageFilePath, 'utf8');
-      const parsed = JSON.parse(raw) as { origins?: unknown };
-      if (!Array.isArray(parsed?.origins)) {
+    return this.mutex.run(async () => {
+      if (!this.storageFilePath) {
         return;
       }
-      this.origins.clear();
-      for (const item of parsed.origins) {
-        if (typeof item !== 'string') {
+      try {
+        const raw = await serializedReadFile(this.storageFilePath);
+        const parsed = JSON.parse(raw) as { origins?: unknown };
+        if (!Array.isArray(parsed?.origins)) {
+          this.origins.clear();
+          return;
+        }
+        this.origins.clear();
+        for (const item of parsed.origins) {
+          if (typeof item !== 'string') {
+            continue;
+          }
+          try {
+            this.origins.add(validateGrampsServerOrigin(item));
+          } catch {
+            // Skip invalid or retired origins.
+          }
+        }
+      } catch {
+        this.origins.clear();
+      }
+    });
+  }
+
+  async syncOrigins(
+    rawUrls: readonly string[],
+    options: { readonly persistEmptyOnDisk?: boolean } = {},
+  ): Promise<readonly string[]> {
+    return this.mutex.run(async () => {
+      const next = new Set<string>();
+      for (const item of rawUrls) {
+        if (typeof item !== 'string' || !item.trim()) {
           continue;
         }
-        try {
-          this.origins.add(validateGrampsServerOrigin(item));
-        } catch {
-          // Skip invalid or retired origins.
-        }
+        next.add(validateGrampsServerOrigin(item));
       }
-    } catch {
-      // Allowlist file does not exist yet on fresh install.
-    }
+      this.origins.clear();
+      for (const origin of next) {
+        this.origins.add(origin);
+      }
+      await this.persist(options.persistEmptyOnDisk ? [] : this.list());
+      return this.list();
+    });
   }
 
-  async syncOrigins(rawUrls: readonly string[]): Promise<readonly string[]> {
-    const next = new Set<string>();
-    for (const item of rawUrls) {
-      if (typeof item !== 'string' || !item.trim()) {
-        continue;
-      }
-      next.add(validateGrampsServerOrigin(item));
-    }
-    this.origins.clear();
-    for (const origin of next) {
-      this.origins.add(origin);
-    }
-    await this.persist();
-    return this.list();
-  }
-
-  private async persist(): Promise<void> {
+  private async persist(overrideOrigins?: readonly string[]): Promise<void> {
     if (!this.storageFilePath) {
       return;
     }
-    const dir = path.dirname(this.storageFilePath);
-    await mkdir(dir, { mode: 0o700, recursive: true });
-    await writeFile(
+    const originsToPersist = overrideOrigins ?? this.list();
+    await atomicWriteFile0600(
       this.storageFilePath,
-      `${JSON.stringify({ origins: this.list() }, null, 2)}\n`,
-      { encoding: 'utf8', mode: 0o600 },
+      `${JSON.stringify({ origins: originsToPersist }, null, 2)}\n`,
     );
   }
 }
@@ -348,6 +679,8 @@ interface StoredGrampsConnectionPayload {
   readonly accessTokenEncrypted?: unknown;
   readonly refreshToken?: unknown;
   readonly refreshTokenEncrypted?: unknown;
+  readonly idToken?: unknown;
+  readonly idTokenEncrypted?: unknown;
   readonly connectedAt?: unknown;
 }
 
@@ -364,12 +697,21 @@ function cleanOptionalText(value: unknown, maxLen = 160): string | null {
 
 export class GrampsConnectionStore {
   private profile: GrampsConnectionProfile | null = null;
+  private reconnectHint: GrampsReconnectHint | null = null;
+  private readonly mutex = new AsyncFifoMutex();
+  private readonly storageFilePath: string | null;
+  private readonly allowlist: GrampsServerOriginAllowlist;
+  private readonly cipher?: GrampsSecretCipher;
 
   constructor(
-    private readonly storageFilePath: string | null,
-    private readonly allowlist: GrampsServerOriginAllowlist,
-    private readonly cipher?: GrampsSecretCipher,
-  ) {}
+    storageFilePath: string | null,
+    allowlist: GrampsServerOriginAllowlist,
+    cipher?: GrampsSecretCipher,
+  ) {
+    this.storageFilePath = storageFilePath;
+    this.allowlist = allowlist;
+    this.cipher = cipher;
+  }
 
   get(): GrampsConnectionProfile | null {
     return this.profile;
@@ -379,8 +721,45 @@ export class GrampsConnectionStore {
     return this.profile ? toPublicGrampsConnectionProfile(this.profile) : null;
   }
 
-  getAuthHeadersForOrigin(origin: string): Record<string, string> | null {
+  getReconnectHint(): GrampsReconnectHint | null {
+    return this.reconnectHint;
+  }
+
+  getActiveConnectionId(): string | null {
+    return this.profile?.connectionId ?? null;
+  }
+
+  getActiveServerOrigin(): string | null {
+    return this.profile?.serverOrigin ?? null;
+  }
+
+  getBasePathnameForOrigin(origin: string): string | null {
+    if (!this.profile) {
+      return null;
+    }
+    try {
+      const canonical = validateGrampsServerOrigin(origin);
+      if (canonical !== this.profile.serverOrigin) {
+        return null;
+      }
+      return new URL(this.profile.serverUrl).pathname;
+    } catch {
+      return null;
+    }
+  }
+
+  getAuthHeadersForOrigin(
+    origin: string,
+    expectedConnectionId?: string | null,
+  ): Record<string, string> | null {
     if (!this.profile?.accessToken) {
+      return null;
+    }
+    if (
+      expectedConnectionId !== undefined
+      && expectedConnectionId !== null
+      && expectedConnectionId !== this.profile.connectionId
+    ) {
       return null;
     }
     try {
@@ -396,8 +775,18 @@ export class GrampsConnectionStore {
     }
   }
 
-  getRefreshTokenForOrigin(origin: string): string | null {
+  getRefreshTokenForOrigin(
+    origin: string,
+    expectedConnectionId?: string | null,
+  ): string | null {
     if (!this.profile?.refreshToken) {
+      return null;
+    }
+    if (
+      expectedConnectionId !== undefined
+      && expectedConnectionId !== null
+      && expectedConnectionId !== this.profile.connectionId
+    ) {
       return null;
     }
     try {
@@ -408,77 +797,236 @@ export class GrampsConnectionStore {
     }
   }
 
-  async load(): Promise<GrampsConnectionProfile | null> {
-    if (!this.storageFilePath) {
-      return this.profile;
+  getRefreshAuthHeadersForOrigin(
+    origin: string,
+    expectedConnectionId?: string | null,
+  ): Record<string, string> | null {
+    const refreshToken = this.getRefreshTokenForOrigin(origin, expectedConnectionId);
+    if (!refreshToken) {
+      return null;
+    }
+    return {
+      authorization: `Bearer ${refreshToken}`,
+    };
+  }
+
+  getIdTokenForOrigin(
+    origin: string,
+    expectedConnectionId?: string | null,
+  ): string | null {
+    if (!this.profile?.idToken) {
+      return null;
+    }
+    if (
+      expectedConnectionId !== undefined
+      && expectedConnectionId !== null
+      && expectedConnectionId !== this.profile.connectionId
+    ) {
+      return null;
     }
     try {
-      const raw = await readFile(this.storageFilePath, 'utf8');
-      const parsed = JSON.parse(raw) as StoredGrampsConnectionPayload;
-      const serverUrl = normalizeGrampsServerUrl(
-        typeof parsed?.serverUrl === 'string' ? parsed.serverUrl : '',
-      );
-      const serverOrigin = new URL(serverUrl).origin;
-
-      const accessToken = this.decodeSecret(parsed.accessTokenEncrypted, parsed.accessToken);
-      const refreshToken = this.decodeSecret(parsed.refreshTokenEncrypted, parsed.refreshToken);
-
-      this.profile = {
-        serverUrl,
-        serverOrigin,
-        serverName: cleanOptionalText(parsed.serverName, 160) ?? new URL(serverOrigin).host,
-        grampsVersion: cleanOptionalText(parsed.grampsVersion, 64),
-        webApiVersion: cleanOptionalText(parsed.webApiVersion, 64),
-        databaseType: cleanOptionalText(parsed.databaseType, 64),
-        locale: cleanOptionalText(parsed.locale, 32),
-        requiresAuth: parsed.requiresAuth === true,
-        accessToken,
-        refreshToken,
-        connectedAt: cleanOptionalText(parsed.connectedAt, 64) ?? new Date().toISOString(),
-      };
-      await this.allowlist.syncOrigins([serverOrigin]);
-      return this.profile;
+      const canonical = validateGrampsServerOrigin(origin);
+      return canonical === this.profile.serverOrigin ? this.profile.idToken : null;
     } catch {
-      this.profile = null;
       return null;
     }
   }
 
-  async save(input: {
-    readonly serverUrl: string;
-    readonly serverName?: string | null;
-    readonly grampsVersion?: string | null;
-    readonly webApiVersion?: string | null;
-    readonly databaseType?: string | null;
-    readonly locale?: string | null;
-    readonly requiresAuth?: boolean;
-    readonly accessToken?: string | null;
-    readonly refreshToken?: string | null;
-    readonly connectedAt?: string;
-  }): Promise<GrampsConnectionProfile> {
-    const serverUrl = normalizeGrampsServerUrl(input.serverUrl);
-    const serverOrigin = new URL(serverUrl).origin;
-    const accessToken = validateGrampsToken(input.accessToken);
-    const refreshToken = validateGrampsToken(input.refreshToken);
+  async load(): Promise<GrampsConnectionProfile | null> {
+    return this.mutex.run(async () => {
+      if (!this.storageFilePath) {
+        await this.allowlist.syncOrigins(this.profile ? [this.profile.serverOrigin] : []);
+        return this.profile;
+      }
 
-    const next: GrampsConnectionProfile = {
-      serverUrl,
-      serverOrigin,
-      serverName: cleanOptionalText(input.serverName, 160) ?? new URL(serverOrigin).host,
-      grampsVersion: cleanOptionalText(input.grampsVersion, 64),
-      webApiVersion: cleanOptionalText(input.webApiVersion, 64),
-      databaseType: cleanOptionalText(input.databaseType, 64),
-      locale: cleanOptionalText(input.locale, 32),
-      requiresAuth: Boolean(input.requiresAuth),
-      accessToken,
-      refreshToken,
-      connectedAt: cleanOptionalText(input.connectedAt, 64) ?? new Date().toISOString(),
-    };
+      let raw: string;
+      try {
+        raw = await serializedReadFile(this.storageFilePath);
+      } catch {
+        this.profile = null;
+        this.reconnectHint = null;
+        await this.allowlist.syncOrigins([]);
+        return null;
+      }
 
-    this.profile = next;
-    await this.allowlist.syncOrigins([serverOrigin]);
-    await this.persistCurrent();
-    return next;
+      try {
+        const parsed = JSON.parse(raw) as StoredGrampsConnectionPayload;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new GrampsProxyValidationError('Stored Gramps connection payload is invalid.');
+        }
+
+        const serverUrl = normalizeGrampsServerUrl(
+          typeof parsed.serverUrl === 'string' ? parsed.serverUrl : '',
+        );
+        const serverOrigin = new URL(serverUrl).origin;
+        const serverName = cleanOptionalText(parsed.serverName, 160) ?? new URL(serverOrigin).host;
+        const grampsVersion = cleanOptionalText(parsed.grampsVersion, 64);
+        const webApiVersion = cleanOptionalText(parsed.webApiVersion, 64);
+        const databaseType = cleanOptionalText(parsed.databaseType, 64);
+        const locale = cleanOptionalText(parsed.locale, 32);
+        const requiresAuth = parsed.requiresAuth === true;
+        const connectedAt = cleanOptionalText(parsed.connectedAt, 64) ?? new Date().toISOString();
+
+        const hasLegacyPlaintext =
+          'accessToken' in parsed || 'refreshToken' in parsed || 'idToken' in parsed;
+        const encryptedAccessRaw =
+          typeof parsed.accessTokenEncrypted === 'string' && parsed.accessTokenEncrypted.trim()
+            ? parsed.accessTokenEncrypted.trim()
+            : null;
+        const encryptedRefreshRaw =
+          typeof parsed.refreshTokenEncrypted === 'string' && parsed.refreshTokenEncrypted.trim()
+            ? parsed.refreshTokenEncrypted.trim()
+            : null;
+        const encryptedIdRaw =
+          typeof parsed.idTokenEncrypted === 'string' && parsed.idTokenEncrypted.trim()
+            ? parsed.idTokenEncrypted.trim()
+            : null;
+        const hasEncryptedSecrets = Boolean(
+          encryptedAccessRaw || encryptedRefreshRaw || encryptedIdRaw,
+        );
+
+        // Fail closed: NEVER accept plaintext tokens from disk; only decrypt safeStorage ciphertext.
+        const accessToken = this.decryptProtectedSecret(encryptedAccessRaw);
+        const refreshToken = this.decryptProtectedSecret(encryptedRefreshRaw);
+        const idToken = this.decryptProtectedSecret(encryptedIdRaw);
+
+        // Purge any legacy plaintext secret keys from disk immediately while preserving
+        // non-sensitive server metadata (and valid encrypted blobs if still present).
+        if (hasLegacyPlaintext) {
+          await this.writeDiskPayload({
+            serverUrl,
+            serverName,
+            grampsVersion,
+            webApiVersion,
+            databaseType,
+            locale,
+            requiresAuth,
+            ...(accessToken && encryptedAccessRaw
+              ? { accessTokenEncrypted: encryptedAccessRaw }
+              : {}),
+            ...(refreshToken && encryptedRefreshRaw
+              ? { refreshTokenEncrypted: encryptedRefreshRaw }
+              : {}),
+            ...(idToken && encryptedIdRaw ? { idTokenEncrypted: encryptedIdRaw } : {}),
+            connectedAt,
+          });
+        }
+
+        this.profile = {
+          connectionId: randomUUID(),
+          serverUrl,
+          serverOrigin,
+          serverName,
+          grampsVersion,
+          webApiVersion,
+          databaseType,
+          locale,
+          requiresAuth,
+          accessToken,
+          refreshToken,
+          idToken,
+          connectedAt,
+          sessionOnly: false,
+        };
+
+        if (!accessToken && !refreshToken) {
+          if (hasLegacyPlaintext) {
+            this.reconnectHint = {
+              serverUrl,
+              serverName,
+              reason: 'legacy-plaintext-purged',
+            };
+          } else if (hasEncryptedSecrets) {
+            this.reconnectHint = {
+              serverUrl,
+              serverName,
+              reason: 'encryption-unavailable',
+            };
+          } else if (requiresAuth) {
+            this.reconnectHint = {
+              serverUrl,
+              serverName,
+              reason: 'session-only-reconnect',
+            };
+          } else {
+            this.reconnectHint = null;
+          }
+        } else {
+          this.reconnectHint = null;
+        }
+
+        await this.allowlist.syncOrigins([serverOrigin]);
+        return this.profile;
+      } catch {
+        if (
+          raw.includes('accessToken')
+          || raw.includes('refreshToken')
+          || raw.includes('idToken')
+        ) {
+          await serializedRemoveFile(this.storageFilePath).catch(() => undefined);
+        }
+        this.profile = null;
+        this.reconnectHint = null;
+        await this.allowlist.syncOrigins([]);
+        return null;
+      }
+    });
+  }
+
+  async save(
+    input: {
+      readonly serverUrl: string;
+      readonly serverName?: string | null;
+      readonly grampsVersion?: string | null;
+      readonly webApiVersion?: string | null;
+      readonly databaseType?: string | null;
+      readonly locale?: string | null;
+      readonly requiresAuth?: boolean;
+      readonly accessToken?: string | null;
+      readonly refreshToken?: string | null;
+      readonly idToken?: string | null;
+      readonly connectedAt?: string;
+    },
+    options: { readonly shouldCommit?: () => boolean } = {},
+  ): Promise<GrampsConnectionProfile> {
+    return this.mutex.run(async () => {
+      if (options.shouldCommit && !options.shouldCommit()) {
+        throw new GrampsProxyValidationError(
+          'Gramps Web server connection changed while saving. Please retry.',
+          409,
+        );
+      }
+
+      const serverUrl = normalizeGrampsServerUrl(input.serverUrl);
+      const serverOrigin = new URL(serverUrl).origin;
+      const accessToken = validateGrampsToken(input.accessToken);
+      const refreshToken = validateGrampsToken(input.refreshToken);
+      const idToken = validateGrampsToken(input.idToken);
+
+      const encrypted = this.encryptSecretsForDisk({ accessToken, refreshToken, idToken });
+      const next: GrampsConnectionProfile = {
+        connectionId: randomUUID(),
+        serverUrl,
+        serverOrigin,
+        serverName: cleanOptionalText(input.serverName, 160) ?? new URL(serverOrigin).host,
+        grampsVersion: cleanOptionalText(input.grampsVersion, 64),
+        webApiVersion: cleanOptionalText(input.webApiVersion, 64),
+        databaseType: cleanOptionalText(input.databaseType, 64),
+        locale: cleanOptionalText(input.locale, 32),
+        requiresAuth: Boolean(input.requiresAuth),
+        accessToken,
+        refreshToken,
+        idToken,
+        connectedAt: cleanOptionalText(input.connectedAt, 64) ?? new Date().toISOString(),
+        sessionOnly: encrypted.sessionOnly,
+      };
+
+      await this.persistSnapshot(next, encrypted.fields);
+      await this.allowlist.syncOrigins([serverOrigin]);
+      this.profile = next;
+      this.reconnectHint = null;
+      return next;
+    });
   }
 
   async updateSessionTokens(
@@ -486,119 +1034,183 @@ export class GrampsConnectionStore {
     tokens: {
       readonly accessToken?: string | null;
       readonly refreshToken?: string | null;
+      readonly idToken?: string | null;
     },
+    expectedConnectionId?: string | null,
   ): Promise<boolean> {
-    if (!this.profile) {
-      return false;
-    }
-    let canonical: string;
-    try {
-      canonical = validateGrampsServerOrigin(targetOrigin);
-    } catch {
-      return false;
-    }
-    if (canonical !== this.profile.serverOrigin) {
-      return false;
-    }
-    const nextAccess =
-      tokens.accessToken !== undefined
-        ? validateGrampsToken(tokens.accessToken)
-        : this.profile.accessToken;
-    const nextRefresh =
-      tokens.refreshToken !== undefined
-        ? validateGrampsToken(tokens.refreshToken)
-        : this.profile.refreshToken;
-    if (nextAccess === this.profile.accessToken && nextRefresh === this.profile.refreshToken) {
+    return this.mutex.run(async () => {
+      if (!this.profile) {
+        return false;
+      }
+      if (
+        expectedConnectionId !== undefined
+        && expectedConnectionId !== null
+        && expectedConnectionId !== this.profile.connectionId
+      ) {
+        return false;
+      }
+      let canonical: string;
+      try {
+        canonical = validateGrampsServerOrigin(targetOrigin);
+      } catch {
+        return false;
+      }
+      if (canonical !== this.profile.serverOrigin) {
+        return false;
+      }
+
+      const nextAccess =
+        tokens.accessToken !== undefined
+          ? validateGrampsToken(tokens.accessToken)
+          : this.profile.accessToken;
+      const nextRefresh =
+        tokens.refreshToken !== undefined
+          ? validateGrampsToken(tokens.refreshToken)
+          : this.profile.refreshToken;
+      const nextId =
+        tokens.idToken !== undefined
+          ? validateGrampsToken(tokens.idToken)
+          : this.profile.idToken;
+
+      const encrypted = this.encryptSecretsForDisk({
+        accessToken: nextAccess,
+        refreshToken: nextRefresh,
+        idToken: nextId,
+      });
+
+      const nextProfile: GrampsConnectionProfile = {
+        ...this.profile,
+        accessToken: nextAccess,
+        refreshToken: nextRefresh,
+        idToken: nextId,
+        sessionOnly: encrypted.sessionOnly,
+      };
+      await this.persistSnapshot(nextProfile, encrypted.fields);
+      this.profile = nextProfile;
+      this.reconnectHint = null;
       return true;
-    }
-    this.profile = {
-      ...this.profile,
-      accessToken: nextAccess,
-      refreshToken: nextRefresh,
-    };
-    await this.persistCurrent();
-    return true;
+    });
   }
 
-  async clearSessionTokens(): Promise<void> {
-    if (!this.profile) {
-      return;
-    }
-    if (!this.profile.accessToken && !this.profile.refreshToken) {
-      return;
-    }
-    this.profile = {
-      ...this.profile,
-      accessToken: null,
-      refreshToken: null,
-    };
-    await this.persistCurrent();
+  async clearSessionTokens(expectedConnectionId?: string | null): Promise<boolean> {
+    return this.mutex.run(async () => {
+      if (!this.profile) {
+        return false;
+      }
+      if (
+        expectedConnectionId !== undefined
+        && expectedConnectionId !== null
+        && expectedConnectionId !== this.profile.connectionId
+      ) {
+        return false;
+      }
+      const nextProfile: GrampsConnectionProfile = {
+        ...this.profile,
+        accessToken: null,
+        refreshToken: null,
+        idToken: null,
+        sessionOnly: false,
+      };
+      await this.persistSnapshot(nextProfile, {});
+      this.profile = nextProfile;
+      this.reconnectHint = null;
+      return true;
+    });
   }
 
   async clear(): Promise<void> {
-    this.profile = null;
-    await this.allowlist.clear();
-    if (this.storageFilePath) {
-      await rm(this.storageFilePath, { force: true });
+    return this.mutex.run(async () => {
+      this.profile = null;
+      this.reconnectHint = null;
+      await this.allowlist.clear();
+      if (this.storageFilePath) {
+        await serializedRemoveFile(this.storageFilePath);
+      }
+    });
+  }
+
+  private decryptProtectedSecret(encryptedValue: string | null): string | null {
+    if (!encryptedValue || !this.cipher?.isAvailable()) {
+      return null;
+    }
+    try {
+      return validateGrampsToken(this.cipher.decrypt(encryptedValue));
+    } catch {
+      return null;
     }
   }
 
-  private decodeSecret(encryptedValue: unknown, plaintextValue: unknown): string | null {
-    if (
-      typeof encryptedValue === 'string'
-      && encryptedValue.trim()
-      && this.cipher?.isAvailable()
-    ) {
-      try {
-        return validateGrampsToken(this.cipher.decrypt(encryptedValue));
-      } catch {
-        return null;
-      }
+  private encryptSecretsForDisk(secrets: {
+    readonly accessToken: string | null;
+    readonly refreshToken: string | null;
+    readonly idToken: string | null;
+  }): {
+    readonly sessionOnly: boolean;
+    readonly fields: Record<string, string>;
+  } {
+    const hasAnySecret = Boolean(secrets.accessToken || secrets.refreshToken || secrets.idToken);
+    if (!hasAnySecret) {
+      return { sessionOnly: false, fields: {} };
     }
-    if (typeof plaintextValue === 'string' && plaintextValue.trim()) {
-      try {
-        return validateGrampsToken(plaintextValue);
-      } catch {
-        return null;
-      }
+    if (!this.cipher?.isAvailable()) {
+      // Fail closed to session-only memory: NEVER write plaintext secrets to disk.
+      return { sessionOnly: true, fields: {} };
     }
-    return null;
+    try {
+      const fields: Record<string, string> = {};
+      if (secrets.accessToken) {
+        const encryptedAccess = this.cipher.encrypt(secrets.accessToken);
+        if (typeof encryptedAccess !== 'string' || !encryptedAccess.trim()) {
+          return { sessionOnly: true, fields: {} };
+        }
+        fields.accessTokenEncrypted = encryptedAccess.trim();
+      }
+      if (secrets.refreshToken) {
+        const encryptedRefresh = this.cipher.encrypt(secrets.refreshToken);
+        if (typeof encryptedRefresh !== 'string' || !encryptedRefresh.trim()) {
+          return { sessionOnly: true, fields: {} };
+        }
+        fields.refreshTokenEncrypted = encryptedRefresh.trim();
+      }
+      if (secrets.idToken) {
+        const encryptedId = this.cipher.encrypt(secrets.idToken);
+        if (typeof encryptedId !== 'string' || !encryptedId.trim()) {
+          return { sessionOnly: true, fields: {} };
+        }
+        fields.idTokenEncrypted = encryptedId.trim();
+      }
+      return { sessionOnly: false, fields };
+    } catch {
+      return { sessionOnly: true, fields: {} };
+    }
   }
 
-  private async persistCurrent(): Promise<void> {
-    if (!this.storageFilePath || !this.profile) {
+  private async writeDiskPayload(payload: Record<string, unknown>): Promise<void> {
+    if (!this.storageFilePath) {
       return;
     }
-    const dir = path.dirname(this.storageFilePath);
-    await mkdir(dir, { mode: 0o700, recursive: true });
-    const canEncrypt = Boolean(this.cipher?.isAvailable());
-    const accessSecret = this.profile.accessToken
-      ? canEncrypt
-        ? { accessTokenEncrypted: this.cipher!.encrypt(this.profile.accessToken) }
-        : { accessToken: this.profile.accessToken }
-      : {};
-    const refreshSecret = this.profile.refreshToken
-      ? canEncrypt
-        ? { refreshTokenEncrypted: this.cipher!.encrypt(this.profile.refreshToken) }
-        : { refreshToken: this.profile.refreshToken }
-      : {};
-    const diskPayload = {
-      serverUrl: this.profile.serverUrl,
-      serverName: this.profile.serverName,
-      grampsVersion: this.profile.grampsVersion,
-      webApiVersion: this.profile.webApiVersion,
-      databaseType: this.profile.databaseType,
-      locale: this.profile.locale,
-      requiresAuth: this.profile.requiresAuth,
-      ...accessSecret,
-      ...refreshSecret,
-      connectedAt: this.profile.connectedAt,
-    };
-    await writeFile(
-      this.storageFilePath,
-      `${JSON.stringify(diskPayload, null, 2)}\n`,
-      { encoding: 'utf8', mode: 0o600 },
-    );
+    await atomicWriteFile0600(this.storageFilePath, `${JSON.stringify(payload, null, 2)}\n`);
+  }
+
+  private async persistSnapshot(
+    snapshot: GrampsConnectionProfile,
+    encryptedFields: Record<string, string>,
+  ): Promise<void> {
+    if (!this.storageFilePath) {
+      return;
+    }
+    // NEVER write plaintext accessToken, refreshToken, or idToken to disk.
+    await this.writeDiskPayload({
+      serverUrl: snapshot.serverUrl,
+      serverName: snapshot.serverName,
+      grampsVersion: snapshot.grampsVersion,
+      webApiVersion: snapshot.webApiVersion,
+      databaseType: snapshot.databaseType,
+      locale: snapshot.locale,
+      requiresAuth: snapshot.requiresAuth,
+      ...encryptedFields,
+      connectedAt: snapshot.connectedAt,
+    });
   }
 }
 
@@ -684,17 +1296,20 @@ export function parseGrampsProxyRequestUrl(
 
     const targetOrigin = validateGrampsServerOrigin(candidateBase.origin);
     const restSegments = segments.slice(2);
-    const restPath = restSegments.length > 0 ? `/${restSegments.join('/')}` : '/';
+    const rawRestPath = restSegments.length > 0 ? `/${restSegments.join('/')}` : '/';
+    const preserveTrailingSlash = rawRestPath.length > 1 && rawRestPath.endsWith('/');
+    const canonicalPathSegments = parseCanonicalPathSegments(rawRestPath);
+    const canonicalPathname = buildCanonicalPathname(canonicalPathSegments, preserveTrailingSlash);
 
     const targetUrl = new URL(targetOrigin);
-    targetUrl.pathname = restPath;
+    targetUrl.pathname = canonicalPathname;
     targetUrl.search = requestUrl.search;
 
     if (targetUrl.origin !== targetOrigin) {
       throw new GrampsProxyValidationError('Resolved target URL escaped target origin.');
     }
 
-    return { targetOrigin, targetUrl };
+    return { targetOrigin, targetUrl, canonicalPathSegments, canonicalPathname };
   }
 
   // Reject scheme-like first segments that are neither http nor https
@@ -704,30 +1319,54 @@ export function parseGrampsProxyRequestUrl(
 
   // Form 2: Configured active-server relative path `/_gramps_proxy/api/...`
   if (!activeServerUrl || !activeServerUrl.trim()) {
-    throw new GrampsProxyValidationError(
-      'No Gramps Web API server is configured yet.',
-      503,
-    );
+    throw new GrampsProxyValidationError('No Gramps Web API server is configured yet.', 503);
   }
 
   const normalizedBase = normalizeGrampsServerUrl(activeServerUrl);
   const baseParsed = new URL(normalizedBase);
   const targetOrigin = validateGrampsServerOrigin(baseParsed.origin);
-  const baseSubpath = baseParsed.pathname.replace(/\/+$/u, '');
-  const relativePath = remainder ? `/${remainder}` : '/';
-  const joinedPath = baseSubpath && baseSubpath !== '/'
-    ? `${baseSubpath}${relativePath}`
-    : relativePath;
+  const baseSegments = parseCanonicalPathSegments(baseParsed.pathname);
+  const rawRelativePath = remainder ? `/${remainder}` : '/';
+  const preserveTrailingSlash = rawRelativePath.length > 1 && rawRelativePath.endsWith('/');
+  const relativeSegments = parseCanonicalPathSegments(rawRelativePath);
+  const canonicalPathSegments = [...baseSegments, ...relativeSegments];
+  const canonicalPathname = buildCanonicalPathname(canonicalPathSegments, preserveTrailingSlash);
 
   const targetUrl = new URL(targetOrigin);
-  targetUrl.pathname = joinedPath;
+  targetUrl.pathname = canonicalPathname;
   targetUrl.search = requestUrl.search;
 
   if (targetUrl.origin !== targetOrigin) {
     throw new GrampsProxyValidationError('Resolved target URL escaped target origin.');
   }
 
-  return { targetOrigin, targetUrl };
+  return { targetOrigin, targetUrl, canonicalPathSegments, canonicalPathname };
+}
+
+function isTokenRefreshPathname(pathname: string): boolean {
+  return /\/api\/token\/refresh\/?$/iu.test(pathname);
+}
+
+function isTokenLoginPathname(pathname: string): boolean {
+  return /\/api\/token\/?$/iu.test(pathname);
+}
+
+function isTokenIssuingEndpoint(method: string, pathname: string): boolean {
+  if (method === 'POST') {
+    return (
+      /\/api\/token(?:\/refresh|\/create_owner)?\/?$/iu.test(pathname)
+      || /\/api\/oidc\/tokens\/?$/iu.test(pathname)
+      || /\/api\/users\/-\/password\/change\/?$/iu.test(pathname)
+    );
+  }
+  if (method === 'GET') {
+    return /\/api\/oidc\/callback\/?$/iu.test(pathname);
+  }
+  return false;
+}
+
+function isOidcLogoutPathname(pathname: string): boolean {
+  return /\/api\/oidc\/logout\/?$/iu.test(pathname);
 }
 
 export async function handleGrampsProxyRequest(
@@ -775,21 +1414,130 @@ export async function handleGrampsProxyRequest(
     );
   }
 
+  if (options.getActiveServerOrigin) {
+    const activeOriginRaw = options.getActiveServerOrigin();
+    let canonicalActiveOrigin: string | null = null;
+    if (activeOriginRaw) {
+      try {
+        canonicalActiveOrigin = validateGrampsServerOrigin(activeOriginRaw);
+      } catch {
+        canonicalActiveOrigin = null;
+      }
+    }
+    if (!canonicalActiveOrigin || canonicalActiveOrigin !== parsedTarget.targetOrigin) {
+      return Response.json(
+        { error: 'Target Gramps Web server origin does not match the selected server.' },
+        { status: 403 },
+      );
+    }
+  }
+
+  let configuredBasePathname: string | null = null;
+  if (options.getActiveServerBasePath) {
+    configuredBasePathname = options.getActiveServerBasePath(parsedTarget.targetOrigin);
+    if (
+      configuredBasePathname === null
+      || !isPathnameWithinBase(parsedTarget.canonicalPathname, configuredBasePathname)
+    ) {
+      return Response.json(
+        { error: 'Target Gramps Web request path is outside the selected server base path.' },
+        { status: 403 },
+      );
+    }
+  }
+
+  const rawConnectionIdHeader = request.headers.get(GRAMPS_CONNECTION_ID_HEADER);
+  const requestedConnectionId =
+    rawConnectionIdHeader === null ? null : rawConnectionIdHeader.trim();
+  const mustRequireConnectionId = Boolean(
+    options.requireConnectionId
+    || (options.requireConnectionIdForMutations && MUTATING_METHODS.has(method)),
+  );
+  let boundConnectionId: string | null = null;
+  if (options.getActiveConnectionId) {
+    const activeConnectionId = options.getActiveConnectionId();
+    if (requestedConnectionId !== null) {
+      if (
+        !requestedConnectionId
+        || !activeConnectionId
+        || requestedConnectionId !== activeConnectionId
+      ) {
+        return Response.json(
+          {
+            error:
+              'Gramps Web server connection changed or was disconnected. Refresh before retrying.',
+          },
+          { status: 409 },
+        );
+      }
+      boundConnectionId = activeConnectionId;
+    } else if (mustRequireConnectionId) {
+      return Response.json(
+        {
+          error:
+            'Missing Gramps Web session connection binding header. Refresh before retrying.',
+        },
+        { status: 409 },
+      );
+    } else {
+      boundConnectionId = activeConnectionId;
+    }
+  } else if (mustRequireConnectionId && !requestedConnectionId) {
+    return Response.json(
+      {
+        error: 'Missing Gramps Web session connection binding header. Refresh before retrying.',
+      },
+      { status: 409 },
+    );
+  } else {
+    boundConnectionId = requestedConnectionId;
+  }
+
+  // Forward ONLY non-credential headers from the renderer; auth headers are injected
+  // exclusively in the Electron main process bound to selected server origin + connectionId.
   const forwardedHeaders = new Headers();
-  for (const headerName of FORWARDED_REQUEST_HEADERS) {
+  for (const headerName of NON_CREDENTIAL_FORWARDED_HEADERS) {
     const value = request.headers.get(headerName);
     if (value && !hasControlChars(value)) {
       forwardedHeaders.set(headerName, value);
     }
   }
 
-  if (!forwardedHeaders.has('authorization') && options.getAuthHeadersForOrigin) {
-    const activeAuthHeaders = options.getAuthHeadersForOrigin(parsedTarget.targetOrigin);
-    if (activeAuthHeaders) {
-      for (const [key, value] of Object.entries(activeAuthHeaders)) {
-        if (value && !hasControlChars(value)) {
-          forwardedHeaders.set(key, value);
-        }
+  // Strip any client-supplied credential query parameters (?jwt=..., ?access_token=..., etc.).
+  // For OIDC logout on the active server origin, substitute the real main-process id_token
+  // when the renderer passes the non-secret sentinel.
+  const preserveOidcIdToken =
+    method === 'GET'
+    && isOidcLogoutPathname(parsedTarget.canonicalPathname)
+    && parsedTarget.targetUrl.searchParams.get('id_token') === RENDERER_ID_TOKEN_SENTINEL;
+  stripQueryCredentials(parsedTarget.targetUrl, {
+    ...(preserveOidcIdToken ? { preserveKeys: new Set(['id_token']) } : {}),
+  });
+  if (preserveOidcIdToken) {
+    const realIdToken =
+      options.getIdTokenForOrigin?.(parsedTarget.targetOrigin, boundConnectionId) ?? null;
+    if (realIdToken) {
+      parsedTarget.targetUrl.searchParams.set('id_token', realIdToken);
+    } else {
+      parsedTarget.targetUrl.searchParams.delete('id_token');
+    }
+  }
+
+  // Inject auth headers exclusively from main-process session state bound to origin + connectionId.
+  let activeAuthHeaders: Record<string, string> | null = null;
+  if (method === 'POST' && isTokenRefreshPathname(parsedTarget.canonicalPathname)) {
+    activeAuthHeaders =
+      options.getRefreshAuthHeadersForOrigin?.(parsedTarget.targetOrigin, boundConnectionId)
+      ?? null;
+  } else if (!(method === 'POST' && isTokenLoginPathname(parsedTarget.canonicalPathname))) {
+    activeAuthHeaders =
+      options.getAuthHeadersForOrigin?.(parsedTarget.targetOrigin, boundConnectionId) ?? null;
+  }
+
+  if (activeAuthHeaders) {
+    for (const [key, value] of Object.entries(activeAuthHeaders)) {
+      if (value && !hasControlChars(value)) {
+        forwardedHeaders.set(key, value);
       }
     }
   }
@@ -830,7 +1578,15 @@ export async function handleGrampsProxyRequest(
       }
 
       const locationHeader = upstream.headers.get('location');
-      void upstream.body?.cancel().catch(() => undefined);
+      upstream.body?.cancel().catch(() => undefined);
+
+      // Unconditionally reject 307/308 method-and-body-preserving redirects across all origins.
+      if (upstream.status === 307 || upstream.status === 308) {
+        return Response.json(
+          { error: `Upstream ${upstream.status} redirect is forbidden.` },
+          { status: 403 },
+        );
+      }
 
       if (!locationHeader || hop === MAX_REDIRECT_HOPS) {
         return Response.json(
@@ -842,7 +1598,10 @@ export async function handleGrampsProxyRequest(
       let nextUrl: URL;
       try {
         nextUrl = new URL(locationHeader, currentUrl);
-        validateGrampsServerOrigin(nextUrl.origin);
+        validateGrampsServerOrigin(nextUrl.href);
+        const preserveSlash = nextUrl.pathname.length > 1 && nextUrl.pathname.endsWith('/');
+        const canonicalNextSegments = parseCanonicalPathSegments(nextUrl.pathname);
+        nextUrl.pathname = buildCanonicalPathname(canonicalNextSegments, preserveSlash);
       } catch (error) {
         const status = error instanceof GrampsProxyValidationError ? error.statusCode : 403;
         return Response.json(
@@ -877,6 +1636,16 @@ export async function handleGrampsProxyRequest(
         for (const headerName of CREDENTIAL_REQUEST_HEADERS) {
           forwardedHeaders.delete(headerName);
         }
+        stripCrossOriginQueryCredentials(currentUrl, nextUrl);
+      } else if (
+        configuredBasePathname !== null
+        && nextUrl.origin === parsedTarget.targetOrigin
+        && !isPathnameWithinBase(nextUrl.pathname, configuredBasePathname)
+      ) {
+        return Response.json(
+          { error: 'Upstream redirect escaped the selected Gramps Web server base path.' },
+          { status: 403 },
+        );
       }
 
       currentUrl = nextUrl;
@@ -921,31 +1690,87 @@ export async function handleGrampsProxyRequest(
   const statusWithoutBody =
     upstream.status === 204 || upstream.status === 205 || upstream.status === 304;
 
-  // Passively capture JWT session tokens from POST /api/token/ or /api/token/refresh/
-  // strictly for the target origin so main-process integration.provide stays in sync.
-  const isTokenEndpoint =
-    currentMethod === 'POST'
-    && upstream.status === 200
-    && /\/api\/token(?:\/refresh)?\/?$/iu.test(currentUrl.pathname)
-    && Boolean(options.onTokenResponse);
+  // Capture real JWT session tokens in the main process strictly for the active origin +
+  // connectionId and redact secrets before sending non-secret claims back to the renderer.
+  const shouldProcessTokenResponse =
+    upstream.status === 200
+    && !statusWithoutBody
+    && isTokenIssuingEndpoint(currentMethod, currentUrl.pathname)
+    && (Boolean(options.onTokenResponse) || options.redactTokenResponses !== false);
 
-  if (isTokenEndpoint && !statusWithoutBody) {
+  if (shouldProcessTokenResponse) {
     const rawText = await upstream.text();
     try {
-      const parsed = JSON.parse(rawText) as {
-        access_token?: unknown;
-        refresh_token?: unknown;
-      };
-      if (typeof parsed?.access_token === 'string' && parsed.access_token.trim()) {
-        options.onTokenResponse?.(currentUrl.origin, {
-          accessToken: parsed.access_token.trim(),
-          ...(typeof parsed.refresh_token === 'string' && parsed.refresh_token.trim()
-            ? { refreshToken: parsed.refresh_token.trim() }
-            : {}),
-        });
+      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const realAccessToken =
+          typeof parsed.access_token === 'string' && parsed.access_token.trim()
+            ? parsed.access_token.trim()
+            : null;
+        const realRefreshToken =
+          typeof parsed.refresh_token === 'string' && parsed.refresh_token.trim()
+            ? parsed.refresh_token.trim()
+            : null;
+        const realIdToken =
+          typeof parsed.id_token === 'string' && parsed.id_token.trim()
+            ? parsed.id_token.trim()
+            : null;
+
+        if (realAccessToken || realRefreshToken || realIdToken) {
+          if (
+            options.getActiveConnectionId
+            && boundConnectionId !== null
+            && options.getActiveConnectionId() !== boundConnectionId
+          ) {
+            return Response.json(
+              {
+                error:
+                  'Gramps Web server connection changed or was disconnected. Refresh before retrying.',
+              },
+              { status: 409 },
+            );
+          }
+
+          const tokenStored = await options.onTokenResponse?.(
+            currentUrl.origin,
+            boundConnectionId,
+            {
+              ...(realAccessToken ? { accessToken: realAccessToken } : {}),
+              ...(realRefreshToken ? { refreshToken: realRefreshToken } : {}),
+              ...(realIdToken ? { idToken: realIdToken } : {}),
+            },
+          );
+          if (tokenStored === false) {
+            return Response.json(
+              {
+                error:
+                  'Gramps Web server connection changed or was disconnected. Refresh before retrying.',
+              },
+              { status: 409 },
+            );
+          }
+
+          if (options.redactTokenResponses !== false) {
+            const redacted: Record<string, unknown> = { ...parsed };
+            if (realAccessToken) {
+              redacted.access_token = createRendererClaimsProjectionJwt(realAccessToken);
+            }
+            if (realRefreshToken) {
+              redacted.refresh_token = RENDERER_REFRESH_TOKEN_SENTINEL;
+            }
+            if (realIdToken) {
+              redacted.id_token = RENDERER_ID_TOKEN_SENTINEL;
+            }
+            responseHeaders.delete('content-length');
+            return new Response(JSON.stringify(redacted), {
+              headers: responseHeaders,
+              status: upstream.status,
+            });
+          }
+        }
       }
     } catch {
-      // Ignore non-JSON bodies; pass original payload through untouched.
+      // Non-JSON payload; pass through untouched.
     }
     return new Response(rawText, {
       headers: responseHeaders,
@@ -963,10 +1788,12 @@ export async function verifyGrampsServerConnection(options: {
   readonly serverUrl: string;
   readonly accessToken?: string | null;
   readonly fetchImpl?: typeof fetch;
+  readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
 }): Promise<VerifiedGrampsServerConnection> {
   const serverUrl = normalizeGrampsServerUrl(options.serverUrl);
   const serverOrigin = new URL(serverUrl).origin;
+  const serverBasePathname = new URL(serverUrl).pathname;
   const accessToken = validateGrampsToken(options.accessToken);
 
   const allowlist = new GrampsServerOriginAllowlist(null, [serverOrigin]);
@@ -974,10 +1801,13 @@ export async function verifyGrampsServerConnection(options: {
   const proxyOptions: GrampsProxyHandlerOptions = {
     allowlist,
     fetchImpl: options.fetchImpl,
+    getActiveServerBasePath: (origin) => (origin === serverOrigin ? serverBasePathname : null),
+    getActiveServerOrigin: () => serverOrigin,
     getAuthHeadersForOrigin: accessToken
       ? (origin) => (origin === serverOrigin ? { authorization: `Bearer ${accessToken}` } : null)
       : undefined,
     rendererOrigin: INTERNAL_GRAMPS_COMPANION_ORIGIN,
+    signal: options.signal,
     timeoutMs: options.timeoutMs ?? 15_000,
   };
 
