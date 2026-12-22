@@ -1,6 +1,6 @@
 {
   "name": "gramps-js",
-  "version": "26.12.0",
+  "version": "26.12.1",
   "private": true,
   "type": "module",
   "description": "Real Upstream Gramps Web Client packaged as a native Nimi Desktop companion connecting directly to your self-hosted Gramps Web API server via a scoped main-process proxy, with an on-demand AI Genealogy Historian Copilot and live cross-app genealogy integration.",
@@ -107,9 +107,9 @@
     "@material/material-color-utilities": "^0.4.0",
     "@material/web": "^2.5.0",
     "@mdi/js": "^7.4.47",
-    "@nimiplatform/app-shell": "^0.27.0",
+    "@nimiplatform/app-shell": "^0.28.0",
     "@nimiplatform/kit": "^0.27.0",
-    "@nimiplatform/sdk": "^0.27.0",
+    "@nimiplatform/sdk": "^0.27.1",
     "@tmcw/togeojson": "7.1.3",
     "d3": "^7.9.2",
     "d3-array": "^3.2.5",
@@ -136,7 +136,7 @@
   "devDependencies": {
     "@electron/packager": "^20.3.0",
     "@maplibre/maplibre-gl-style-spec": "^26.5.1",
-    "@nimiplatform/app-tools": "^0.18.0",
+    "@nimiplatform/app-tools": "^0.18.1",
     "@nimiplatform/nimi-coding": "^0.7.1",
     "@rollup/plugin-node-resolve": "^16.0.3",
     "@rollup/plugin-replace": "^5.0.7",

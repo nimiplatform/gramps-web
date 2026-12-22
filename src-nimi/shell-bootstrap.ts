@@ -3,15 +3,8 @@ import { registerNimiShellElements } from '@nimiplatform/app-shell/runtime';
 
 export {
   bindNimiShellLifecycle,
-  createNimiShellLifecycleController,
-  isNimiRevocationReasonCode,
-  isSnapshotRevoked,
-  NIMI_REVOCATION_REASON_CODES,
-  resolveNimiShellViewKey,
-  type NimiScopeChangeDetailLike,
   type NimiShellClearReason,
   type NimiShellLifecycleCallbacks,
-  type NimiShellLifecycleController,
   type NimiShellLifecycleState,
 } from './shell-lifecycle.js';
 

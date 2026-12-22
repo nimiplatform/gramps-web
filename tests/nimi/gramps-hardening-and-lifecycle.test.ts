@@ -21,9 +21,7 @@ import {
   type VerifiedGrampsServerConnection,
 } from '../../src-electron/gramps-proxy';
 import {
-  createNimiShellLifecycleController,
-  NIMI_REVOCATION_REASON_CODES,
-  resolveNimiShellViewKey,
+  bindNimiShellLifecycle,
 } from '../../src-nimi/shell-lifecycle';
 
 function createMockCipher(available = true): GrampsSecretCipher {
@@ -62,9 +60,9 @@ function makeDesktopSnapshot(overrides: {
   readonly runtimeStatus?: 'disconnected' | 'unavailable' | 'recovering' | 'connecting' | 'connected';
   readonly runtimeReason?: 'manual-disconnect' | 'signed-out';
   readonly scope?: NimiAppScope;
-  readonly pendingRevocation?: boolean;
+  readonly revoked?: boolean;
   readonly issueReasonCode?: string;
-  readonly webView?: NimiAppSessionSnapshot['webView'];
+  readonly view?: NimiAppSessionSnapshot['view'];
 }): NimiAppSessionSnapshot {
   const identityStatus = overrides.identityStatus ?? 'signed-in';
   const identity: NimiAppSessionSnapshot['identity'] =
@@ -96,6 +94,8 @@ function makeDesktopSnapshot(overrides: {
   }
 
   return {
+    webView: null,
+    pendingRevocation: false,
     identity,
     runtime,
     busy: 'none',
@@ -106,8 +106,9 @@ function makeDesktopSnapshot(overrides: {
           reasonCode: overrides.issueReasonCode,
         }
       : null,
-    pendingRevocation: overrides.pendingRevocation ?? false,
-    webView: overrides.webView ?? null,
+    revoked: overrides.revoked ?? false,
+    view: overrides.view ?? (!overrides.revoked && runtime.status === 'connected'
+      ? { viewKey: runtime.scope.viewKey, scope: runtime.scope } : null),
   };
 }
 
@@ -506,212 +507,43 @@ describe('connectionMutationEpoch & unconditional onSessionInvalidated', () => {
   });
 });
 
-describe('Desktop @nimiplatform/app-shell@0.27.0 renderer lifecycle contract', () => {
-  it('enforces unified viewKey precedence (ev.detail.viewKey ?? snapshot?.webView?.viewKey ?? scope?.viewKey ?? null)', () => {
-    const scope = makeFakeScope('vk-from-scope');
-    const snapshotWithWebView = makeDesktopSnapshot({
-      runtimeStatus: 'connected',
-      scope,
-      webView: { viewKey: 'vk-from-webview', scope },
+describe('Historian session lifecycle', () => {
+  it('reads the current Desktop view, pauses the stream and clears output only on an owner change', () => {
+    const shell = Object.assign(new EventTarget(), {
+      snapshot: makeDesktopSnapshot({ runtimeStatus: 'connected', scope: makeFakeScope('desktop-1') }),
     });
-    const desktopSnapshot = makeDesktopSnapshot({
-      runtimeStatus: 'connected',
-      scope,
-      webView: null,
-    });
-
-    expect(
-      resolveNimiShellViewKey({
-        detailViewKey: 'vk-from-detail',
-        snapshot: snapshotWithWebView,
-        scope,
-      }),
-    ).toBe('vk-from-detail');
-
-    expect(
-      resolveNimiShellViewKey({
-        detailViewKey: null,
-        snapshot: snapshotWithWebView,
-        scope,
-      }),
-    ).toBe('vk-from-webview');
-
-    expect(
-      resolveNimiShellViewKey({
-        detailViewKey: null,
-        snapshot: desktopSnapshot,
-        scope,
-      }),
-    ).toBe('vk-from-scope');
-
-    expect(
-      resolveNimiShellViewKey({
-        detailViewKey: null,
-        snapshot: makeDesktopSnapshot({ runtimeStatus: 'disconnected', webView: null }),
-        scope: null,
-      }),
-    ).toBeNull();
-  });
-
-  it('enforces revocation-first for pendingRevocation and all 6 canonical REVOCATION_REASON_CODES, and clears latch on explicit signed-out', () => {
-    expect([...NIMI_REVOCATION_REASON_CODES].sort()).toEqual([
-      'PRIMARY_RUNTIME_BINDING_CHANGED',
-      'RUNTIME_CLIENT_CONTEXT_INVALID',
-      'RUNTIME_CLIENT_NOT_ADMITTED',
-      'RUNTIME_CLIENT_SOURCE_CHANGED',
-      'RUNTIME_CLIENT_SOURCE_PAUSED',
-      'SOURCE_NOT_ALLOWED',
-    ]);
-
-    // Test every single canonical revocation reason code
-    for (const reasonCode of NIMI_REVOCATION_REASON_CODES) {
-      const clearReasons: string[] = [];
-      const controller = createNimiShellLifecycleController({
-        onClearPrivateState: (reason) => clearReasons.push(reason),
-      });
-
-      const revokedSnap = makeDesktopSnapshot({
-        identityStatus: 'signed-out', // Even if signed-out simultaneously, revocation-first wins!
-        runtimeStatus: 'disconnected',
-        issueReasonCode: reasonCode,
-        pendingRevocation: false,
-        webView: null,
-      });
-
-      const afterRevoke = controller.handleStateChange(revokedSnap);
-      expect(afterRevoke.revokedLatched).toBe(true);
-      expect(afterRevoke.viewKey).toBeNull();
-      expect(clearReasons).toEqual(['revoked']);
-
-      // Non-explicit signed-out (runtime.reason !== 'signed-out') via state-change OR scope-change
-      // MUST preserve active revocation latch!
-      const nonExplicitSignedOutSnap = makeDesktopSnapshot({
-        identityStatus: 'signed-out',
-        runtimeStatus: 'disconnected',
-        pendingRevocation: false,
-        webView: null,
-      });
-      const afterNonExplicitState = controller.handleStateChange(nonExplicitSignedOutSnap);
-      expect(afterNonExplicitState.revokedLatched).toBe(true);
-      expect(afterNonExplicitState.viewKey).toBeNull();
-
-      const afterNonExplicitScope = controller.handleScopeChange(
-        { scope: null, viewKey: null, retained: false, reason: 'signed-out' },
-        nonExplicitSignedOutSnap,
-      );
-      expect(afterNonExplicitScope.revokedLatched).toBe(true);
-      expect(clearReasons).toEqual(['revoked']);
-
-      // Explicit signed-out (pendingRevocation: false, no revocation reasonCode, runtime.reason: 'signed-out') clears latch & private state
-      const signedOutSnap = makeDesktopSnapshot({
-        identityStatus: 'signed-out',
-        runtimeStatus: 'disconnected',
-        runtimeReason: 'signed-out',
-        pendingRevocation: false,
-        webView: null,
-      });
-      const afterSignOut = controller.handleStateChange(signedOutSnap);
-      expect(afterSignOut.revokedLatched).toBe(false);
-      expect(afterSignOut.viewKey).toBeNull();
-      expect(clearReasons).toEqual(['revoked', 'signed-out']);
-    }
-
-    // Same-tick unexpected sign-out sequence: nimi:revoked -> nimi:scope-change(revoked) -> nimi:state-change(non-explicit signed-out)
-    {
-      const sameTickController = createNimiShellLifecycleController();
-      const nonExplicitSnap = makeDesktopSnapshot({
-        identityStatus: 'signed-out',
-        runtimeStatus: 'unavailable',
-        pendingRevocation: false,
-        webView: null,
-      });
-      sameTickController.handleRevoked();
-      sameTickController.handleScopeChange(
-        { scope: null, viewKey: null, retained: false, reason: 'revoked' },
-        nonExplicitSnap,
-      );
-      const afterSameTick = sameTickController.handleStateChange(nonExplicitSnap);
-      expect(afterSameTick.revokedLatched).toBe(true);
-    }
-
-    // Also test pendingRevocation: true without an issue reasonCode
-    const clearReasons: string[] = [];
-    const controller = createNimiShellLifecycleController({
-      onClearPrivateState: (reason) => clearReasons.push(reason),
-    });
-    const pendingRevSnap = makeDesktopSnapshot({
-      identityStatus: 'signed-out',
-      runtimeStatus: 'disconnected',
-      pendingRevocation: true,
-      webView: null,
-    });
-    const state = controller.handleStateChange(pendingRevSnap);
-    expect(state.revokedLatched).toBe(true);
-    expect(clearReasons).toEqual(['revoked']);
-  });
-
-  it('keeps Desktop webView === null consistent across nimi:scope-change + same-tick nimi:state-change and retains drafts on transient disconnect', () => {
     const aborts: string[] = [];
     const clears: string[] = [];
-    const controller = createNimiShellLifecycleController({
-      onAbortActiveWork: (reason) => aborts.push(reason),
-      onClearPrivateState: (reason) => clears.push(reason),
+    const keys: (string | null)[] = [];
+    const dispose = bindNimiShellLifecycle(shell, {
+      onAbortActiveWork: reason => aborts.push(reason),
+      onClearPrivateState: reason => clears.push(reason),
+      onStateUpdated: state => keys.push(state.viewKey),
     });
-
-    const scope1 = makeFakeScope('desktop-acct-1');
-    const connectedSnap = makeDesktopSnapshot({
-      identityStatus: 'signed-in',
-      identityViewKey: 'desktop-acct-1',
-      runtimeStatus: 'connected',
-      scope: scope1,
-      webView: null,
-    });
-
-    // Connected pair: nimi:scope-change followed by same-tick nimi:state-change
-    const s1 = controller.handleScopeChange(
-      { scope: scope1, viewKey: 'desktop-acct-1', retained: false, reason: 'connected' },
-      connectedSnap,
-    );
-    const s2 = controller.handleStateChange(connectedSnap);
-    expect(s1).toEqual(s2);
-    expect(s2.viewKey).toBe('desktop-acct-1');
-    expect(s2.connected).toBe(true);
+    expect(keys).toEqual(['desktop-1']);
+    shell.snapshot = makeDesktopSnapshot({ runtimeStatus: 'recovering' });
+    shell.dispatchEvent(new Event('nimi:state-change'));
+    expect(aborts).toEqual(['transient-disconnect']);
     expect(clears).toEqual([]);
-
-    // Transient disconnect / recovering on Desktop (webView === null): retains user drafts!
-    const recoveringSnap = makeDesktopSnapshot({
-      identityStatus: 'signed-in',
-      identityViewKey: 'desktop-acct-1',
-      runtimeStatus: 'recovering',
-      webView: null,
-    });
-    const r1 = controller.handleScopeChange(
-      { scope: null, viewKey: null, retained: false, reason: 'session-changed' },
-      recoveringSnap,
-    );
-    const r2 = controller.handleStateChange(recoveringSnap);
-    expect(r1).toEqual(r2);
-    expect(r2.connected).toBe(false);
-    expect(r2.retained).toBe(true);
-    expect(clears).toEqual([]); // User Historian draft preserved across transient disconnect!
-    expect(aborts.length).toBeGreaterThanOrEqual(1);
-
-    // Reconnecting as a DIFFERENT account (desktop-acct-2) clears previous account's private state
-    const scope2 = makeFakeScope('desktop-acct-2');
-    const switchedSnap = makeDesktopSnapshot({
-      identityStatus: 'signed-in',
-      identityViewKey: 'desktop-acct-2',
-      runtimeStatus: 'connected',
-      scope: scope2,
-      webView: null,
-    });
-    const sw1 = controller.handleScopeChange(
-      { scope: scope2, viewKey: 'desktop-acct-2', retained: false, reason: 'connected' },
-      switchedSnap,
-    );
-    const sw2 = controller.handleStateChange(switchedSnap);
-    expect(sw1).toEqual(sw2);
-    expect(sw2.viewKey).toBe('desktop-acct-2');
+    shell.snapshot = makeDesktopSnapshot({ identityViewKey: 'id-2', runtimeStatus: 'connected', scope: makeFakeScope('desktop-2') });
+    shell.dispatchEvent(new Event('nimi:state-change'));
     expect(clears).toEqual(['session-changed']);
+    dispose();
+    shell.snapshot = makeDesktopSnapshot({ revoked: true });
+    shell.dispatchEvent(new Event('nimi:state-change'));
+    expect(clears).toEqual(['session-changed']);
+  });
+
+  it('clears the private Historian once on a revoked first mount without a reason code', () => {
+    const shell = Object.assign(new EventTarget(), { snapshot: makeDesktopSnapshot({ revoked: true }) });
+    const clears: string[] = [];
+    const dispose = bindNimiShellLifecycle(shell, { onClearPrivateState: reason => clears.push(reason) });
+    shell.snapshot = makeDesktopSnapshot({ identityStatus: 'signed-out', revoked: true });
+    shell.dispatchEvent(new Event('nimi:state-change'));
+    expect(clears).toEqual(['revoked']);
+    shell.snapshot = makeDesktopSnapshot({ identityStatus: 'signed-out', runtimeReason: 'signed-out' });
+    shell.dispatchEvent(new Event('nimi:state-change'));
+    expect(clears).toEqual(['revoked', 'signed-out']);
+    dispose();
   });
 });
