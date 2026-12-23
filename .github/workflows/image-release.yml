@@ -8,6 +8,7 @@ on:
 
 jobs:
   build:
+    if: github.repository != 'nimiplatform/gramps-web'
     runs-on: ubuntu-latest
     steps:
       - name: checkout code
