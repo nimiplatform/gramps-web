@@ -24,7 +24,7 @@
     "build:electron:production": "node scripts/clean-electron-production.mjs && node scripts/build-upstream.mjs && node scripts/build-overlay.mjs --production && pnpm run build:electron && node scripts/package-electron-production.mjs",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit && tsc -p tsconfig.nimi.json --noEmit",
     "test": "vitest run --config vitest.nimi.config.ts",
-    "test:app": "vitest run --config vitest.nimi.config.ts",
+    "test:app": "pnpm run build && pnpm test",
     "test:upstream": "vitest run --config vitest.config.js",
     "test:watch": "vitest --config vitest.nimi.config.ts",
     "lint:eslint": "eslint --ext .js,.ts . --ignore-path .gitignore",
