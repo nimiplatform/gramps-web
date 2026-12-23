@@ -347,7 +347,7 @@ function mountGrampsCompanionOverlay(): void {
   const subtitle = createEl(
     'p',
     'gramps-nimi-subtitle',
-    'Grounded biographical narratives, historical era context, and research-gap checklists from your live Gramps Web API (read-only).',
+    'Draft Narrative sends family records to your chosen AI model. Review the AI draft before sharing it. Your tree stays unchanged.',
   );
   titleWrap.append(title, subtitle);
 
